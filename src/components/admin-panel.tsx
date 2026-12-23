@@ -449,7 +449,7 @@ export function AdminPanel({
                 </div>
               )}
 
-              {view === "content" && <CatalogManager />}
+              {view === "content" && <CatalogManager canManageMedia={canUsePermission(identity, "media")} />}
               {view === "media" && <MediaLibrary mode="manage" />}
               {view === "storage" && role === "owner" && <GoogleDriveManager callbackStatus={driveStatus} />}
               {view === "editors" && role === "owner" && (

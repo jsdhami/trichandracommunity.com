@@ -104,7 +104,7 @@ function dateTimeToIso(value: string) {
   return Number.isNaN(date.getTime()) ? null : date.toISOString();
 }
 
-export function CatalogManager() {
+export function CatalogManager({ canManageMedia }: { canManageMedia: boolean }) {
   const [section, setSection] = useState(Object.keys(catalog)[0]);
   const [entries, setEntries] = useState<CatalogEntry[]>([]);
   const [editingSlug, setEditingSlug] = useState("");
@@ -498,6 +498,7 @@ export function CatalogManager() {
               onAttachmentsChange={(attachments) => updateField("attachments", attachments)}
               references={draft.references}
               fileCategory={mediaCategoryForSection(section)}
+              canManageMedia={canManageMedia}
             />
           </div>
 
