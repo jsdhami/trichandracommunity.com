@@ -1,0 +1,42 @@
+import { NextResponse } from "next/server";
+import { getMediaFile } from "@/lib/media-store";
+import {
+  ensureGoogleDrivePdfDownloadRestricted,
+  MediaConflictError,
+} from "@/lib/google-drive-files";
+import {
+  GoogleDriveAccountError,
+  GoogleDriveConfigurationError,
+} from "@/lib/google-drive";
+
+export const runtime = "nodejs";
+type RouteContext = { params: Promise<{ id: string }> };
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export async function GET(request: Request, { params }: RouteContext) {
+  const { id } = await params;
+  if (!uuidPattern.test(id)) return NextResponse.json({ error: "A valid file ID is required." }, { status: 400 });
+  const file = getMediaFile(id);
+  if (!file || file.access_level !== "public") {
+    return NextResponse.json({ error: "Public file not found." }, { status: 404 });
+  }
+  try {
+    await ensureGoogleDrivePdfDownloadRestricted(file);
+    if (!file.drive_file_id) {
+      return NextResponse.json({ error: "This PDF has no Google Drive file ID." }, { status: 409 });
+    }
+    const view = new URL(request.url).searchParams.get("open") === "1" ? "view" : "preview";
+    const destination = `https://drive.google.com/file/d/${encodeURIComponent(file.drive_file_id)}/${view}`;
+    return NextResponse.redirect(destination, {
+      status: 302,
+      headers: { "Cache-Control": "private, no-store" },
+    });
+  } catch (error) {
+    if (error instanceof MediaConflictError) return NextResponse.json({ error: error.message }, { status: 409 });
+    if (error instanceof GoogleDriveConfigurationError || error instanceof GoogleDriveAccountError) {
+      return NextResponse.json({ error: error.message }, { status: 503 });
+    }
+    console.error("Could not enforce Google Drive PDF restrictions.", error instanceof Error ? error.name : "Unknown error");
+    return NextResponse.json({ error: "Google Drive could not enforce the PDF download restriction. Preview is unavailable." }, { status: 502 });
+  }
+}
