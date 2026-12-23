@@ -16,7 +16,7 @@
     "@tiptap/extension-text-align": "^3.35.3",
     "@tiptap/react": "^3.35.3",
     "@tiptap/starter-kit": "^3.35.3",
-    "better-sqlite3": "^11.10.0",
+    "better-sqlite3": "^13.2.0",
     "dompurify": "^3.5.2",
     "googleapis": "^191.0.0",
     "katex": "^0.18.10",
