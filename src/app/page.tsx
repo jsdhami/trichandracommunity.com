@@ -309,7 +309,7 @@ export default async function Home() {
             <h2>Grow with the community</h2>
             <p>Share knowledge, contribute resources, and help fellow students succeed.</p>
           </div>
-          <Link className="cta-button" href="/contribute">Join the community <ArrowRight size={17} /></Link>
+          <Link className="cta-button" href="https://www.facebook.com/TriChandraCommunity">Join the community <ArrowRight size={17} /></Link>
         </div>
       </section>
     </main>
