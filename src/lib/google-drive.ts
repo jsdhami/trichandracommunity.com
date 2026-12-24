@@ -799,6 +799,24 @@ export async function deleteGoogleDriveObject(accountId: string, fileId: string 
   }
 }
 
+export async function isGoogleDriveFileMissingOrTrashed(
+  accountId: string,
+  fileId: string,
+): Promise<boolean> {
+  const { client } = await googleDriveForAccount(accountId);
+  try {
+    const metadata = await retryGoogleRequest(() => client.files.get({
+      fileId,
+      fields: "id,trashed",
+    }));
+    return metadata.data.trashed === true;
+  } catch (error) {
+    if (isMissingDriveFile(error)) return true;
+    if (isGoogleReauthorizationError(error)) await markGoogleDriveAccountReconnectRequired(accountId);
+    throw error;
+  }
+}
+
 export async function getGoogleDriveObject(
   accountId: string,
   fileId: string,
@@ -806,6 +824,17 @@ export async function getGoogleDriveObject(
 ) {
   const { client } = await googleDriveForAccount(accountId);
   try {
+    const metadata = await retryGoogleRequest(() => client.files.get({
+      fileId,
+      fields: "id,trashed",
+    }));
+    if (metadata.data.trashed === true) {
+      const missingError = new Error("The Google Drive file has been moved to Trash.") as Error & {
+        response?: { status: number };
+      };
+      missingError.response = { status: 404 };
+      throw missingError;
+    }
     return await retryGoogleRequest(() => client.files.get(
       { fileId, alt: "media" },
       {

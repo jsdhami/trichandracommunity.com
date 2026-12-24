@@ -8,6 +8,7 @@ import {
   FileText,
   HardDrive,
   Image as ImageIcon,
+  RefreshCw,
   Search,
   Shield,
   Trash2,
@@ -370,6 +371,35 @@ export function MediaLibrary({
       : [...current, file]);
   }
 
+  async function syncWithDrive() {
+    setBusy(true);
+    setError("");
+    setMessage("");
+    try {
+      const response = await fetch("/api/admin/files/sync", { method: "POST" });
+      const payload = await response.json() as {
+        checked?: number;
+        removed?: number;
+        skippedReferenced?: number;
+        errors?: number;
+        error?: string;
+      };
+      if (!response.ok) throw new Error(payload.error ?? "Could not sync with Google Drive.");
+      await loadFiles();
+      const parts = [
+        `Checked ${payload.checked ?? 0} file${payload.checked === 1 ? "" : "s"}`,
+        `${payload.removed ?? 0} removed`,
+      ];
+      if (payload.skippedReferenced) parts.push(`${payload.skippedReferenced} missing but still used by content`);
+      if (payload.errors) parts.push(`${payload.errors} could not be checked`);
+      setMessage(`Sync complete: ${parts.join(", ")}.`);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not sync with Google Drive.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   function confirmSelection() {
     if (!selectedAssets.length) return;
     if (multiSelect) onSelectMultiple?.(selectedAssets);
@@ -391,10 +421,20 @@ export function MediaLibrary({
             <h2 id={titleId}>Google Drive file library</h2>
             <p>Upload, preview, organize, and reuse images and PDFs across the community site.</p>
           </div>
-          <label className="media-upload-button primary-button">
-            <Upload size={15} /> Upload files
-            <input ref={uploadRef} type="file" accept={acceptedForSelection(mode, mediaType)} multiple disabled={!configured || busy} onChange={(event) => void uploadFiles(event.target.files)} />
-          </label>
+          <div className="media-library-header-actions" style={{ display: "flex", gap: "0.75rem", alignItems: "center" }}>
+            <button
+              className="secondary-button"
+              type="button"
+              disabled={!providerConfigured || busy}
+              onClick={() => void syncWithDrive()}
+            >
+              <RefreshCw size={15} /> Sync with Drive
+            </button>
+            <label className="media-upload-button primary-button">
+              <Upload size={15} /> Upload files
+              <input ref={uploadRef} type="file" accept={acceptedForSelection(mode, mediaType)} multiple disabled={!configured || busy} onChange={(event) => void uploadFiles(event.target.files)} />
+            </label>
+          </div>
         </div>
       )}
 

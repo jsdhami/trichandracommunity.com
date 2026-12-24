@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import sharp from "sharp";
-import { executeSql, getDatabase, queryOne, withTransaction } from "@/lib/database";
+import { executeSql, getDatabase, queryAll, queryOne, withTransaction } from "@/lib/database";
 import { refreshCatalogMediaReferences } from "@/lib/catalog-store";
 import {
   deleteGoogleDriveObject,
@@ -11,6 +11,7 @@ import {
   getGoogleDriveAccount,
   getGoogleDriveObject,
   isGoogleDriveConfigured,
+  isGoogleDriveFileMissingOrTrashed,
   isGoogleReauthorizationError,
   listGoogleDriveAccounts,
   markGoogleDriveAccountReconnectRequired,
@@ -263,10 +264,17 @@ export async function uploadMediaFile(
     { sha256, mimeType: detectedMime, accessLevel, replaceId: replaceId ?? null },
   );
   if (duplicate) {
-    if (replaceId) {
-      throw new MediaConflictError("An identical file is already in the Drive library. Select the existing file instead of replacing it.");
+    const stale = duplicate.drive_account_id && duplicate.drive_file_id
+      ? await isGoogleDriveFileMissingOrTrashed(duplicate.drive_account_id, duplicate.drive_file_id).catch(() => false)
+      : false;
+    if (stale) {
+      await removeUnreferencedMediaRecord(duplicate.id);
+    } else {
+      if (replaceId) {
+        throw new MediaConflictError("An identical file is already in the Drive library. Select the existing file instead of replacing it.");
+      }
+      return { asset: toMediaAsset(duplicate), reused: true };
     }
-    return { asset: toMediaAsset(duplicate), reused: true };
   }
 
   let thumbnailBuffer: Buffer | null = null;
@@ -426,6 +434,70 @@ export async function deleteGoogleDriveMediaFile(file: MediaFileRecord) {
     if (thumbnailDeleted) throw new DrivePartialDeleteError(error);
     throw error;
   }
+}
+
+async function removeUnreferencedMediaRecord(id: string): Promise<"removed" | "referenced"> {
+  const database = await getDatabase();
+  return withTransaction(database, async (transaction) => {
+    const references = await queryOne<{ count: number }>(
+      transaction,
+      `SELECT COUNT(DISTINCT section || '/' || slug) AS count
+       FROM catalog_file_references WHERE file_id = ?`,
+      [id],
+    );
+    if (Number(references?.count ?? 0) > 0) return "referenced";
+    const result = await executeSql(
+      transaction,
+      "DELETE FROM media_files WHERE id = ? AND status = 'ready'",
+      [id],
+    );
+    if (result.rowsAffected > 0) {
+      await recordMediaEvent(id, "delete", transaction);
+    }
+    return "removed";
+  });
+}
+
+export type DriveSyncResult = {
+  checked: number;
+  removed: number;
+  skippedReferenced: number;
+  errors: number;
+};
+
+export async function syncMediaLibraryWithDrive(): Promise<DriveSyncResult> {
+  const database = await getDatabase();
+  const files = await queryAll<Pick<MediaFileRecord, "id" | "drive_account_id" | "drive_file_id">>(
+    database,
+    `SELECT files.id, files.drive_account_id, files.drive_file_id
+     FROM media_files AS files
+     INNER JOIN google_drive_accounts AS accounts ON accounts.id = files.drive_account_id
+     WHERE files.provider = 'google-drive'
+       AND files.status = 'ready'
+       AND files.drive_account_id IS NOT NULL
+       AND files.drive_file_id IS NOT NULL
+       AND accounts.status = 'connected'`,
+  );
+
+  let removed = 0;
+  let skippedReferenced = 0;
+  let errors = 0;
+
+  for (const file of files) {
+    if (!file.drive_account_id || !file.drive_file_id) continue;
+    try {
+      const missing = await isGoogleDriveFileMissingOrTrashed(file.drive_account_id, file.drive_file_id);
+      if (!missing) continue;
+      const outcome = await removeUnreferencedMediaRecord(file.id);
+      if (outcome === "removed") removed += 1;
+      else skippedReferenced += 1;
+    } catch (error) {
+      errors += 1;
+      console.error(`Could not verify Google Drive file ${file.drive_file_id}.`, error);
+    }
+  }
+
+  return { checked: files.length, removed, skippedReferenced, errors };
 }
 
 export async function ensureGoogleDrivePdfDownloadRestricted(file: MediaFileRecord) {
