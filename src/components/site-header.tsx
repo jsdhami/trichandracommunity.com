@@ -41,7 +41,7 @@ export function SiteHeader() {
           <span className="brand-mark"><span className="brand-monogram">TC</span></span>
           <span>
             <strong>Tri-Chandra Community</strong>
-            <small>ACADEMIC RESOURCES HUB</small>
+            <small>ACADEMIC RESOURCE HUB</small>
           </span>
         </Link>
         <nav className="nav-links" aria-label="Main navigation">
