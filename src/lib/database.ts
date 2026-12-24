@@ -75,8 +75,8 @@ export function isConstraintError(error: unknown): boolean {
 }
 
 async function initializeDatabase(): Promise<Client> {
-  const tursoUrl = process.env.TURSO_DATABASE_URL?.trim();
-  const tursoAuthToken = process.env.TURSO_AUTH_TOKEN?.trim();
+  const tursoUrl = process.env.TC_TURSO_DATABASE_URL?.trim();
+  const tursoAuthToken = process.env.TC_TURSO_AUTH_TOKEN?.trim();
 
   let client: Client;
   let isLocalFile = false;
@@ -88,11 +88,11 @@ async function initializeDatabase(): Promise<Client> {
     });
   } else {
     if (process.env.VERCEL) {
-      throw new Error("TURSO_DATABASE_URL must be configured when deploying on Vercel.");
+      throw new Error("TC_TURSO_DATABASE_URL must be configured when deploying on Vercel.");
     }
-    const configuredPath = process.env.DATABASE_PATH?.trim() || undefined;
+    const configuredPath = process.env.TC_TURSO_DATABASE_PATH?.trim() || undefined;
     if (configuredPath && !isAbsolute(configuredPath)) {
-      throw new Error("DATABASE_PATH must be an absolute path when configured.");
+      throw new Error("TC_TURSO_DATABASE_PATH must be an absolute path when configured.");
     }
     const databasePath = configuredPath ?? join(process.cwd(), ".local-data", "trichandra.sqlite");
     mkdirSync(configuredPath ? dirname(databasePath) : join(process.cwd(), ".local-data"), { recursive: true });
