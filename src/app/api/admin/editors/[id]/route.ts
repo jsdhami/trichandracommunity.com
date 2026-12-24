@@ -33,7 +33,7 @@ export async function PATCH(request: Request, { params }: RouteContext) {
   if (typeof permissions === "string") return NextResponse.json({ error: permissions }, { status: 400 });
 
   try {
-    if (!updateAdminEditor(id, profile, permissions)) {
+    if (!(await updateAdminEditor(id, profile, permissions))) {
       return NextResponse.json({ error: "Editor account not found." }, { status: 404 });
     }
     return NextResponse.json({ saved: true });
@@ -49,7 +49,7 @@ export async function DELETE(_request: Request, { params }: RouteContext) {
   const { id } = await params;
   if (!idPattern.test(id)) return NextResponse.json({ error: "A valid editor ID is required." }, { status: 400 });
   try {
-    if (!disableAdminEditor(id)) return NextResponse.json({ error: "Active editor account not found." }, { status: 404 });
+    if (!(await disableAdminEditor(id))) return NextResponse.json({ error: "Active editor account not found." }, { status: 404 });
     return NextResponse.json({ disabled: true });
   } catch (error) {
     console.error("Could not disable an editor account.", error instanceof Error ? error.name : "Unknown error");

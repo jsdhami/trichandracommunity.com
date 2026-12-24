@@ -3,7 +3,7 @@ import { searchCatalog } from "@/lib/catalog-store";
 
 export const runtime = "nodejs";
 
-export function GET(request: Request) {
+export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
   const query = searchParams.get("q")?.trim() ?? "";
   const section = searchParams.get("section")?.trim();
@@ -13,7 +13,7 @@ export function GET(request: Request) {
   }
 
   try {
-    const results = searchCatalog(query, section || undefined)
+    const results = (await searchCatalog(query, section || undefined))
       .map(({ slug, title, summary, category, section: sectionName }) => ({ slug, title, summary, category, section: sectionName }));
     return NextResponse.json({ results });
   } catch (error) {

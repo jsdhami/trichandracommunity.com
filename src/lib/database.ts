@@ -1,24 +1,111 @@
-import Database from "better-sqlite3";
+import { createClient, type Client, type InArgs, type Transaction } from "@libsql/client";
 import { mkdirSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
+import { pathToFileURL } from "node:url";
 
-type DatabaseGlobal = typeof globalThis & { triChandraDatabase?: Database.Database };
+export type SqlExecutor = Pick<Client, "execute">;
+export type DatabaseClient = Client;
+export type DatabaseTransaction = Transaction;
+
+type DatabaseGlobal = typeof globalThis & {
+  triChandraDatabasePromise?: Promise<Client>;
+};
 const databaseGlobal = globalThis as DatabaseGlobal;
 
-export function getDatabase() {
-  if (databaseGlobal.triChandraDatabase) return databaseGlobal.triChandraDatabase;
+export async function queryAll<T>(
+  executor: SqlExecutor,
+  sql: string,
+  args: InArgs = [],
+): Promise<T[]> {
+  const result = await executor.execute({ sql, args });
+  return result.rows as unknown as T[];
+}
 
-  const configuredPath = process.env.DATABASE_PATH?.trim() || undefined;
-  if (configuredPath && !isAbsolute(configuredPath)) {
-    throw new Error("DATABASE_PATH must be an absolute path when configured.");
+export async function queryOne<T>(
+  executor: SqlExecutor,
+  sql: string,
+  args: InArgs = [],
+): Promise<T | undefined> {
+  const result = await executor.execute({ sql, args });
+  return (result.rows[0] as unknown as T | undefined) ?? undefined;
+}
+
+export async function executeSql(
+  executor: SqlExecutor,
+  sql: string,
+  args: InArgs = [],
+) {
+  return executor.execute({ sql, args });
+}
+
+export async function withTransaction<T>(
+  client: Client,
+  operation: (transaction: Transaction) => Promise<T>,
+): Promise<T> {
+  const transaction = await client.transaction("write");
+  try {
+    const result = await operation(transaction);
+    await transaction.commit();
+    return result;
+  } catch (error) {
+    try {
+      await transaction.rollback();
+    } catch {
+      // Transaction may already be closed or rolled back by the server.
+    }
+    throw error;
+  } finally {
+    transaction.close();
   }
-  const databasePath = configuredPath ?? join(process.cwd(), ".local-data", "trichandra.sqlite");
-  mkdirSync(configuredPath ? dirname(databasePath) : join(process.cwd(), ".local-data"), { recursive: true });
+}
 
-  const database = new Database(databasePath);
-  database.pragma("journal_mode = WAL");
-  database.pragma("foreign_keys = ON");
-  database.exec(`
+export function isConstraintError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const candidate = error as { code?: unknown; cause?: unknown };
+  if (typeof candidate.code === "string" && candidate.code.startsWith("SQLITE_CONSTRAINT")) {
+    return true;
+  }
+  if (candidate.cause && typeof candidate.cause === "object") {
+    const causeCode = (candidate.cause as { code?: unknown }).code;
+    if (typeof causeCode === "string" && causeCode.startsWith("SQLITE_CONSTRAINT")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function initializeDatabase(): Promise<Client> {
+  const tursoUrl = process.env.TURSO_DATABASE_URL?.trim();
+  const tursoAuthToken = process.env.TURSO_AUTH_TOKEN?.trim();
+
+  let client: Client;
+  let isLocalFile = false;
+
+  if (tursoUrl) {
+    client = createClient({
+      url: tursoUrl,
+      ...(tursoAuthToken ? { authToken: tursoAuthToken } : {}),
+    });
+  } else {
+    if (process.env.VERCEL) {
+      throw new Error("TURSO_DATABASE_URL must be configured when deploying on Vercel.");
+    }
+    const configuredPath = process.env.DATABASE_PATH?.trim() || undefined;
+    if (configuredPath && !isAbsolute(configuredPath)) {
+      throw new Error("DATABASE_PATH must be an absolute path when configured.");
+    }
+    const databasePath = configuredPath ?? join(process.cwd(), ".local-data", "trichandra.sqlite");
+    mkdirSync(configuredPath ? dirname(databasePath) : join(process.cwd(), ".local-data"), { recursive: true });
+    client = createClient({ url: pathToFileURL(databasePath).href });
+    isLocalFile = true;
+  }
+
+  if (isLocalFile) {
+    await client.execute("PRAGMA journal_mode = WAL");
+  }
+  await client.execute("PRAGMA foreign_keys = ON");
+
+  await client.executeMultiple(`
     CREATE TABLE IF NOT EXISTS contributions (
       id TEXT PRIMARY KEY NOT NULL,
       name TEXT NOT NULL CHECK (length(name) BETWEEN 2 AND 80),
@@ -173,17 +260,19 @@ export function getDatabase() {
   `);
 
   const editorColumns = new Set(
-    (database.pragma("table_info(admin_editor_accounts)") as Array<{ name: string }>).map((column) => column.name),
+    (await queryAll<{ name: string }>(client, "PRAGMA table_info(admin_editor_accounts)")).map((column) => column.name),
   );
   if (!editorColumns.has("permissions_json")) {
-    database.exec(`ALTER TABLE admin_editor_accounts ADD COLUMN permissions_json TEXT NOT NULL DEFAULT '["content","media","submissions"]'`);
+    await client.execute(
+      `ALTER TABLE admin_editor_accounts ADD COLUMN permissions_json TEXT NOT NULL DEFAULT '["content","media","submissions"]'`,
+    );
   }
 
   const columns = new Set(
-    (database.pragma("table_info(catalog_items)") as Array<{ name: string }>).map((column) => column.name),
+    (await queryAll<{ name: string }>(client, "PRAGMA table_info(catalog_items)")).map((column) => column.name),
   );
   const mediaColumns = new Set(
-    (database.pragma("table_info(media_files)") as Array<{ name: string }>).map((column) => column.name),
+    (await queryAll<{ name: string }>(client, "PRAGMA table_info(media_files)")).map((column) => column.name),
   );
   const mediaAdditions: Array<[string, string]> = [
     ["provider", "TEXT NOT NULL DEFAULT 'cloudflare-r2'"],
@@ -196,10 +285,12 @@ export function getDatabase() {
     ["description", "TEXT NOT NULL DEFAULT ''"],
   ];
   for (const [name, definition] of mediaAdditions) {
-    if (!mediaColumns.has(name)) database.exec(`ALTER TABLE media_files ADD COLUMN ${name} ${definition}`);
+    if (!mediaColumns.has(name)) {
+      await client.execute(`ALTER TABLE media_files ADD COLUMN ${name} ${definition}`);
+    }
   }
   if (!mediaColumns.has("thumbnail_size_bytes")) {
-    database.exec("ALTER TABLE media_files ADD COLUMN thumbnail_size_bytes INTEGER NOT NULL DEFAULT 0");
+    await client.execute("ALTER TABLE media_files ADD COLUMN thumbnail_size_bytes INTEGER NOT NULL DEFAULT 0");
   }
   const additions: Array<[string, string]> = [
     ["status", "TEXT NOT NULL DEFAULT 'published' CHECK (status IN ('draft', 'published', 'scheduled', 'archived'))"],
@@ -218,10 +309,12 @@ export function getDatabase() {
     ["created_at", "TEXT NOT NULL DEFAULT ''"],
   ];
   for (const [name, definition] of additions) {
-    if (!columns.has(name)) database.exec(`ALTER TABLE catalog_items ADD COLUMN ${name} ${definition}`);
+    if (!columns.has(name)) {
+      await client.execute(`ALTER TABLE catalog_items ADD COLUMN ${name} ${definition}`);
+    }
   }
 
-  database.exec(`
+  await client.executeMultiple(`
     CREATE INDEX IF NOT EXISTS catalog_items_section_status_published
       ON catalog_items(section, status, published_at DESC);
     CREATE INDEX IF NOT EXISTS media_files_provider_account
@@ -266,6 +359,15 @@ export function getDatabase() {
     WHERE NOT EXISTS (SELECT 1 FROM catalog_items_fts AS search WHERE search.rowid = item.rowid);
   `);
 
-  databaseGlobal.triChandraDatabase = database;
-  return database;
+  return client;
+}
+
+export async function getDatabase(): Promise<Client> {
+  if (!databaseGlobal.triChandraDatabasePromise) {
+    databaseGlobal.triChandraDatabasePromise = initializeDatabase().catch((error) => {
+      databaseGlobal.triChandraDatabasePromise = undefined;
+      throw error;
+    });
+  }
+  return databaseGlobal.triChandraDatabasePromise;
 }

@@ -61,7 +61,7 @@ export default async function CatalogPage({
       .map((filter) => [filter.name, getValue(parameters, filter.name)])
       .filter(([, value]) => value),
   );
-  const result = getCatalogPage({
+  const result = await getCatalogPage({
     section,
     query,
     category,

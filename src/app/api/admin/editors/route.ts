@@ -11,13 +11,13 @@ import {
 
 export const runtime = "nodejs";
 
-function publicEditor(editor: ReturnType<typeof listAdminEditors>[number]) {
+async function publicEditor(editor: Awaited<ReturnType<typeof listAdminEditors>>[number]) {
   return {
     id: editor.id,
     email: editor.email,
     status: editor.status,
     createdAt: editor.created_at,
-    profile: getAdminProfile(editor.email),
+    profile: await getAdminProfile(editor.email),
     permissions: parseAdminPermissions(editor.permissions_json),
   };
 }
@@ -26,9 +26,10 @@ export async function GET() {
   const authorization = await requireOwnerSession();
   if ("response" in authorization) return authorization.response;
   try {
+    const editors = await listAdminEditors();
     return NextResponse.json({
       owner: { email: authorization.identity.email, profile: authorization.identity.profile },
-      editors: listAdminEditors().map(publicEditor),
+      editors: await Promise.all(editors.map(publicEditor)),
     });
   } catch (error) {
     console.error("Could not load editor accounts.", error instanceof Error ? error.name : "Unknown error");
@@ -52,8 +53,8 @@ export async function POST(request: Request) {
   if (!email) return NextResponse.json({ error: "Enter a valid Google account email address." }, { status: 400 });
 
   try {
-    const editor = createAdminEditor(email, authorization.identity.email);
-    return NextResponse.json({ editor: publicEditor(editor) }, { status: 201 });
+    const editor = await createAdminEditor(email, authorization.identity.email);
+    return NextResponse.json({ editor: await publicEditor(editor) }, { status: 201 });
   } catch (error) {
     if (error instanceof AdminEditorConflictError) {
       return NextResponse.json({ error: error.message }, { status: 409 });

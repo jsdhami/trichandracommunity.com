@@ -3,14 +3,14 @@ import { NextResponse } from "next/server";
 import { catalog } from "@/lib/catalog";
 import { CatalogMediaError, createCatalogEntry, getCatalogPage } from "@/lib/catalog-store";
 import { requireAdminPermission } from "@/lib/admin-api-auth";
+import { isConstraintError } from "@/lib/database";
 import { contentStatuses } from "@/lib/content-model";
 import { validateCatalogInput } from "@/lib/cms-validation";
 
 export const runtime = "nodejs";
 
 function isConflict(error: unknown) {
-  return !!error && typeof error === "object" && "code" in error &&
-    typeof error.code === "string" && error.code.startsWith("SQLITE_CONSTRAINT");
+  return isConstraintError(error);
 }
 
 export async function GET(request: Request) {
@@ -34,7 +34,7 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: "Page must be positive and page size must be between 1 and 50." }, { status: 400 });
   }
   try {
-    const result = getCatalogPage({
+    const result = await getCatalogPage({
       section,
       status: status as typeof contentStatuses[number] | "all",
       query,
@@ -61,7 +61,7 @@ export async function POST(request: Request) {
   const entry = validateCatalogInput(body);
   if (typeof entry === "string") return NextResponse.json({ error: entry }, { status: 400 });
   try {
-    createCatalogEntry(entry);
+    await createCatalogEntry(entry);
     revalidatePath(`/${entry.section}`);
     revalidatePath(`/${entry.section}/${entry.slug}`);
     return NextResponse.json({ entry }, { status: 201 });

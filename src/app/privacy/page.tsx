@@ -8,7 +8,7 @@ export default function PrivacyPage() {
       <h2>Storage and publication</h2>
       <p>In this local MVP, submissions are stored in a server-side SQLite database and are not displayed publicly. The project does not currently provide student accounts or an automated publishing workflow. A production deployment must configure persistent database backups, appropriate access controls, a retention period, and a contact process.</p>
       <h2>Questions</h2>
-      <p>For privacy questions about this project, contact <a href="mailto:hello@trichandracommunity.com">hello@trichandracommunity.com</a>.</p>
+      <p>For privacy questions about this project, contact <a href="mailto:hello@trichandracommunity.com">trichandracommunity@gmail.com</a>.</p>
     </InfoPage>
   );
 }

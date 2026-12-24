@@ -25,7 +25,7 @@ export async function POST(request: Request) {
   if (Number.isFinite(contentLength) && contentLength > maximumRequestBytes) {
     return NextResponse.json({ error: "Files must be 50 MB or smaller." }, { status: 413 });
   }
-  if (!checkUploadRateLimit()) {
+  if (!(await checkUploadRateLimit())) {
     return NextResponse.json({ error: "Upload limit reached. Try again later." }, { status: 429 });
   }
 

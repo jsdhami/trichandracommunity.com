@@ -14,7 +14,7 @@ export async function GET(request: Request, { params }: RouteContext) {
   if ("response" in authorization) return authorization.response;
   const { id } = await params;
   if (!uuidPattern.test(id)) return NextResponse.json({ error: "A valid file ID is required." }, { status: 400 });
-  const file = getMediaFile(id);
+  const file = await getMediaFile(id);
   if (!file || file.access_level !== "private") {
     return NextResponse.json({ error: "Private file not found." }, { status: 404 });
   }

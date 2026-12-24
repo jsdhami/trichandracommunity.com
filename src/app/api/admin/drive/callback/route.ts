@@ -39,7 +39,7 @@ export async function GET(request: Request) {
   if (!/^[A-Za-z0-9_-]{43}$/.test(state)) return adminRedirect(request, "invalid-state");
   const cookieStore = await cookies();
   if (!verifyGoogleOAuthStateCookie(state, cookieStore.get(googleOAuthStateCookieName(state))?.value) ||
-      !consumeOAuthState(state)) {
+      !(await consumeOAuthState(state))) {
     return adminRedirect(request, "invalid-state", state);
   }
   if (params.has("error")) return adminRedirect(request, "authorization-denied", state);
@@ -57,7 +57,7 @@ export async function GET(request: Request) {
         "Google did not provide a verified account email.",
       );
     }
-    const accountId = storeGoogleDriveAccount(email, refreshToken ?? undefined);
+    const accountId = await storeGoogleDriveAccount(email, refreshToken ?? undefined);
     try {
       await syncGoogleDriveQuota(accountId);
     } catch (error) {

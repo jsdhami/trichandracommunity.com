@@ -7,7 +7,7 @@ export async function GET() {
   let googleLoginEnabled = false;
   let configurationError: string | undefined;
   try {
-    googleLoginEnabled = isGoogleAdminLoginConfigured();
+    googleLoginEnabled = await isGoogleAdminLoginConfigured();
   } catch (error) {
     console.error("Could not check Google administrator sign-in configuration.", error instanceof Error ? error.name : "Unknown error");
     configurationError = "Google sign-in status could not be checked. Contact the site owner.";

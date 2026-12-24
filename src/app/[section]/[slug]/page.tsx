@@ -10,13 +10,13 @@ export const dynamic = "force-dynamic";
 
 type RouteParams = { section: string; slug: string };
 
-function getEntry({ section, slug }: RouteParams): CatalogEntry | undefined {
+async function getEntry({ section, slug }: RouteParams): Promise<CatalogEntry | undefined> {
   if (!catalog[section]) return undefined;
   return getCatalogEntry(section, slug);
 }
 
 export async function generateMetadata({ params }: { params: Promise<RouteParams> }): Promise<Metadata> {
-  const entry = getEntry(await params);
+  const entry = await getEntry(await params);
   if (!entry) return {};
   const description = entry.seoDescription || entry.summary;
   return {
@@ -83,7 +83,7 @@ function formatCitationAuthors(authors: string, title: string) {
 export default async function CatalogDetailPage({ params }: { params: Promise<RouteParams> }) {
   const { section, slug } = await params;
   const content = catalog[section];
-  const entry = getEntry({ section, slug });
+  const entry = await getEntry({ section, slug });
   if (!content || !entry) notFound();
 
   const headings = section === "articles" && entry.body ? getArticleHeadings(entry.body) : [];
@@ -91,7 +91,7 @@ export default async function CatalogDetailPage({ params }: { params: Promise<Ro
     .filter(([key, value]) => key !== "pinned" && typeof value === "string" && value)
     .map(([key, value]) => [metadataLabels[key] ?? key, value as string]);
   const related = section === "articles"
-    ? getCatalogPage({ section, page: 1, pageSize: 4 }).entries.filter((item) => item.slug !== entry.slug).slice(0, 3)
+    ? (await getCatalogPage({ section, page: 1, pageSize: 4 })).entries.filter((item) => item.slug !== entry.slug).slice(0, 3)
     : [];
   const deadlineExpired = deadlineHasPassed(entry.metadata.deadline);
   const updatedDate = Date.parse(entry.updated);

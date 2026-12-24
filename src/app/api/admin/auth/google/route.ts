@@ -20,10 +20,10 @@ function adminRedirect(request: Request, result: string) {
 
 export async function GET(request: Request) {
   try {
-    if (!isGoogleAdminLoginConfigured()) return adminRedirect(request, "google-setup-required");
+    if (!(await isGoogleAdminLoginConfigured())) return adminRedirect(request, "google-setup-required");
     const state = createOAuthState();
     const authorizationUrl = googleAdminAuthorizationUrl(state);
-    saveOAuthState(state);
+    await saveOAuthState(state);
     const response = NextResponse.redirect(authorizationUrl);
     response.cookies.set(googleOAuthStateCookieName(state), hashOAuthState(state), {
       httpOnly: true,

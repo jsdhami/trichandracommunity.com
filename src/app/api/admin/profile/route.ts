@@ -18,7 +18,7 @@ export async function PATCH(request: Request) {
   if (typeof profile === "string") return NextResponse.json({ error: profile }, { status: 400 });
 
   try {
-    return NextResponse.json({ profile: updateAdminProfile(authorization.identity.email, profile) });
+    return NextResponse.json({ profile: await updateAdminProfile(authorization.identity.email, profile) });
   } catch (error) {
     console.error("Could not update the owner profile.", error instanceof Error ? error.name : "Unknown error");
     return NextResponse.json({ error: "The owner profile could not be updated." }, { status: 500 });

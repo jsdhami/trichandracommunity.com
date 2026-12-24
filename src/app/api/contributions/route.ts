@@ -64,7 +64,7 @@ export async function POST(request: Request) {
   };
 
   try {
-    createContribution(record);
+    await createContribution(record);
   } catch (error) {
     console.error("Could not save community contribution.", error);
     return NextResponse.json({ error: "We could not save your contribution. Please try again later." }, { status: 500 });

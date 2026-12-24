@@ -1,7 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { Readable } from "node:stream";
 import { google, type drive_v3 } from "googleapis";
-import { getDatabase } from "@/lib/database";
+import { executeSql, getDatabase, queryAll, queryOne, withTransaction } from "@/lib/database";
 
 const driveScopes = [
   "openid",
@@ -207,21 +207,31 @@ function decryptRefreshToken(envelope: string) {
   ]).toString("utf8");
 }
 
-export function getGoogleDriveAccount(id: string) {
-  return getDatabase().prepare("SELECT * FROM google_drive_accounts WHERE id = ?").get(id) as GoogleDriveAccountRecord | undefined;
+export async function getGoogleDriveAccount(id: string) {
+  const database = await getDatabase();
+  return queryOne<GoogleDriveAccountRecord>(
+    database,
+    "SELECT * FROM google_drive_accounts WHERE id = ?",
+    [id],
+  );
 }
 
-export function findGoogleDriveAccountByEmail(email: string) {
-  return getDatabase().prepare("SELECT * FROM google_drive_accounts WHERE email = ?").get(email.toLowerCase()) as GoogleDriveAccountRecord | undefined;
+export async function findGoogleDriveAccountByEmail(email: string) {
+  const database = await getDatabase();
+  return queryOne<GoogleDriveAccountRecord>(
+    database,
+    "SELECT * FROM google_drive_accounts WHERE email = ?",
+    [email.toLowerCase()],
+  );
 }
 
-export function storeGoogleDriveAccount(email: string, refreshToken?: string) {
-  const database = getDatabase();
+export async function storeGoogleDriveAccount(email: string, refreshToken?: string) {
+  const database = await getDatabase();
   const normalizedEmail = email.trim().toLowerCase();
   if (!normalizedEmail || normalizedEmail.length > 254) {
     throw new GoogleDriveAccountError("Google did not return a usable account email.");
   }
-  const existing = findGoogleDriveAccountByEmail(normalizedEmail);
+  const existing = await findGoogleDriveAccountByEmail(normalizedEmail);
   const now = new Date().toISOString();
   if (!refreshToken && !existing?.refresh_token_encrypted) {
     throw new GoogleDriveAccountError(
@@ -231,124 +241,169 @@ export function storeGoogleDriveAccount(email: string, refreshToken?: string) {
   const encrypted = refreshToken ? encryptRefreshToken(refreshToken) : existing?.refresh_token_encrypted ?? null;
   if (existing) {
     invalidateDriveClient(existing.id);
-    database.prepare(`
-      UPDATE google_drive_accounts
-      SET refresh_token_encrypted = @token, status = 'connected',
-        enabled = CASE WHEN status = 'disconnected' THEN 1 ELSE enabled END,
-        updated_at = @now
-      WHERE id = @id
-    `).run({ token: encrypted, now, id: existing.id });
+    await executeSql(
+      database,
+      `UPDATE google_drive_accounts
+       SET refresh_token_encrypted = @token, status = 'connected',
+         enabled = CASE WHEN status = 'disconnected' THEN 1 ELSE enabled END,
+         updated_at = @now
+       WHERE id = @id`,
+      { token: encrypted, now, id: existing.id },
+    );
     return existing.id;
   }
 
   const id = randomUUID();
-  const maxPriority = database.prepare(
+  const maxPriority = await queryOne<{ priority: number }>(
+    database,
     "SELECT COALESCE(MAX(priority), 0) AS priority FROM google_drive_accounts WHERE status != 'disconnected'",
-  ).get() as { priority: number };
-  database.prepare(`
-    INSERT INTO google_drive_accounts (id, email, refresh_token_encrypted, status, priority, enabled, created_at, updated_at)
-    VALUES (@id, @email, @token, 'connected', @priority, 1, @now, @now)
-  `).run({ id, email: normalizedEmail, token: encrypted, priority: maxPriority.priority + 100, now });
+  );
+  await executeSql(
+    database,
+    `INSERT INTO google_drive_accounts (id, email, refresh_token_encrypted, status, priority, enabled, created_at, updated_at)
+     VALUES (@id, @email, @token, 'connected', @priority, 1, @now, @now)`,
+    {
+      id,
+      email: normalizedEmail,
+      token: encrypted,
+      priority: Number(maxPriority?.priority ?? 0) + 100,
+      now,
+    },
+  );
   return id;
 }
 
-export function consumeOAuthState(state: string) {
-  const database = getDatabase();
+export async function consumeOAuthState(state: string) {
+  const database = await getDatabase();
   const stateHash = hashOAuthState(state);
-  const consume = database.transaction(() => {
-    const record = database.prepare(
+  return withTransaction(database, async (transaction) => {
+    const record = await queryOne<{ expires_at: string }>(
+      transaction,
       "SELECT expires_at FROM google_drive_oauth_states WHERE state_hash = ?",
-    ).get(stateHash) as { expires_at: string } | undefined;
-    database.prepare("DELETE FROM google_drive_oauth_states WHERE state_hash = ?").run(stateHash);
+      [stateHash],
+    );
+    await executeSql(
+      transaction,
+      "DELETE FROM google_drive_oauth_states WHERE state_hash = ?",
+      [stateHash],
+    );
     return !!record && record.expires_at > new Date().toISOString();
   });
-  return consume();
 }
 
-export function saveOAuthState(state: string) {
-  const database = getDatabase();
+export async function saveOAuthState(state: string) {
+  const database = await getDatabase();
   const now = new Date();
-  database.prepare("DELETE FROM google_drive_oauth_states WHERE expires_at <= ?").run(now.toISOString());
-  database.prepare(`
-    INSERT INTO google_drive_oauth_states (state_hash, created_at, expires_at)
-    VALUES (?, ?, ?)
-  `).run(
-    hashOAuthState(state),
-    now.toISOString(),
-    new Date(now.getTime() + oauthStateCookieLifetimeSeconds * 1000).toISOString(),
+  await executeSql(
+    database,
+    "DELETE FROM google_drive_oauth_states WHERE expires_at <= ?",
+    [now.toISOString()],
+  );
+  await executeSql(
+    database,
+    `INSERT INTO google_drive_oauth_states (state_hash, created_at, expires_at)
+     VALUES (?, ?, ?)`,
+    [
+      hashOAuthState(state),
+      now.toISOString(),
+      new Date(now.getTime() + oauthStateCookieLifetimeSeconds * 1000).toISOString(),
+    ],
   );
 }
 
-export function listGoogleDriveAccounts() {
-  return getDatabase().prepare(`
-    SELECT accounts.*,
-      (SELECT COUNT(*) FROM media_files AS files
-        WHERE files.drive_account_id = accounts.id AND files.status = 'ready') AS file_count,
-      (SELECT COALESCE(SUM(files.size_bytes + files.thumbnail_size_bytes), 0) FROM media_files AS files
-        WHERE files.drive_account_id = accounts.id AND files.status = 'ready') AS managed_bytes,
-      (SELECT COUNT(DISTINCT files.id) FROM media_files AS files
-        JOIN catalog_file_references AS refs ON refs.file_id = files.id
-        JOIN catalog_items AS content ON content.section = refs.section AND content.slug = refs.slug
-        WHERE files.drive_account_id = accounts.id AND files.status = 'ready' AND content.status = 'published')
-        AS published_reference_count
-    FROM google_drive_accounts AS accounts
-    ORDER BY accounts.priority ASC, accounts.created_at ASC
-  `).all() as Array<GoogleDriveAccountRecord & {
+export async function listGoogleDriveAccounts() {
+  const database = await getDatabase();
+  const rows = await queryAll<GoogleDriveAccountRecord & {
     file_count: number;
     managed_bytes: number;
     published_reference_count: number;
-  }>;
+  }>(
+    database,
+    `SELECT accounts.*,
+       (SELECT COUNT(*) FROM media_files AS files
+         WHERE files.drive_account_id = accounts.id AND files.status = 'ready') AS file_count,
+       (SELECT COALESCE(SUM(files.size_bytes + files.thumbnail_size_bytes), 0) FROM media_files AS files
+         WHERE files.drive_account_id = accounts.id AND files.status = 'ready') AS managed_bytes,
+       (SELECT COUNT(DISTINCT files.id) FROM media_files AS files
+         JOIN catalog_file_references AS refs ON refs.file_id = files.id
+         JOIN catalog_items AS content ON content.section = refs.section AND content.slug = refs.slug
+         WHERE files.drive_account_id = accounts.id AND files.status = 'ready' AND content.status = 'published')
+         AS published_reference_count
+     FROM google_drive_accounts AS accounts
+     ORDER BY accounts.priority ASC, accounts.created_at ASC`,
+  );
+  return rows.map((row) => ({
+    ...row,
+    file_count: Number(row.file_count ?? 0),
+    managed_bytes: Number(row.managed_bytes ?? 0),
+    published_reference_count: Number(row.published_reference_count ?? 0),
+  }));
 }
 
-export function updateGoogleDriveAccount(
+export async function updateGoogleDriveAccount(
   id: string,
   update: { priority?: number; enabled?: boolean; rootFolderName?: string },
 ) {
-  const account = getGoogleDriveAccount(id);
+  const account = await getGoogleDriveAccount(id);
   if (!account) throw new GoogleDriveAccountError("Google Drive account not found.");
+  const database = await getDatabase();
   if (update.rootFolderName !== undefined) {
     const rootFolderName = update.rootFolderName.replace(/[\u0000-\u001f\u007f]/g, "").trim();
     if (!rootFolderName || rootFolderName.length > 100) {
       throw new GoogleDriveAccountError("The root folder name must be between 1 and 100 characters.");
     }
-    getDatabase().transaction(() => {
-      getDatabase().prepare(`
-        UPDATE google_drive_accounts
-        SET root_folder_name = @name, root_folder_id = NULL, updated_at = @now WHERE id = @id
-      `).run({ name: rootFolderName, now: new Date().toISOString(), id });
-      getDatabase().prepare("DELETE FROM google_drive_folders WHERE account_id = ?").run(id);
-    })();
-  }
-  if (update.priority !== undefined || update.enabled !== undefined) {
-    getDatabase().prepare(`
-      UPDATE google_drive_accounts
-      SET priority = COALESCE(@priority, priority),
-          enabled = COALESCE(@enabled, enabled),
-          updated_at = @now
-      WHERE id = @id
-    `).run({
-      id,
-      priority: update.priority ?? null,
-      enabled: update.enabled === undefined ? null : update.enabled ? 1 : 0,
-      now: new Date().toISOString(),
+    await withTransaction(database, async (transaction) => {
+      await executeSql(
+        transaction,
+        `UPDATE google_drive_accounts
+         SET root_folder_name = @name, root_folder_id = NULL, updated_at = @now WHERE id = @id`,
+        { name: rootFolderName, now: new Date().toISOString(), id },
+      );
+      await executeSql(
+        transaction,
+        "DELETE FROM google_drive_folders WHERE account_id = ?",
+        [id],
+      );
     });
   }
+  if (update.priority !== undefined || update.enabled !== undefined) {
+    await executeSql(
+      database,
+      `UPDATE google_drive_accounts
+       SET priority = COALESCE(@priority, priority),
+           enabled = COALESCE(@enabled, enabled),
+           updated_at = @now
+       WHERE id = @id`,
+      {
+        id,
+        priority: update.priority ?? null,
+        enabled: update.enabled === undefined ? null : update.enabled ? 1 : 0,
+        now: new Date().toISOString(),
+      },
+    );
+  }
 }
 
-export function markGoogleDriveAccountReconnectRequired(id: string) {
+export async function markGoogleDriveAccountReconnectRequired(id: string) {
   invalidateDriveClient(id);
-  getDatabase().prepare(`
-    UPDATE google_drive_accounts SET status = 'reconnect_required', updated_at = ? WHERE id = ?
-  `).run(new Date().toISOString(), id);
+  const database = await getDatabase();
+  await executeSql(
+    database,
+    "UPDATE google_drive_accounts SET status = 'reconnect_required', updated_at = ? WHERE id = ?",
+    [new Date().toISOString(), id],
+  );
 }
 
-export function markGoogleDriveAccountDisconnected(id: string) {
+export async function markGoogleDriveAccountDisconnected(id: string) {
   invalidateDriveClient(id);
-  getDatabase().prepare(`
-    UPDATE google_drive_accounts
-    SET status = 'disconnected', enabled = 0, refresh_token_encrypted = NULL, updated_at = ?
-    WHERE id = ?
-  `).run(new Date().toISOString(), id);
+  const database = await getDatabase();
+  await executeSql(
+    database,
+    `UPDATE google_drive_accounts
+     SET status = 'disconnected', enabled = 0, refresh_token_encrypted = NULL, updated_at = ?
+     WHERE id = ?`,
+    [new Date().toISOString(), id],
+  );
 }
 
 function googleErrorDetails(error: unknown) {
@@ -389,7 +444,7 @@ async function retryGoogleRequest<T>(operation: () => Promise<T>) {
 }
 
 export async function googleDriveForAccount(id: string) {
-  const account = getGoogleDriveAccount(id);
+  const account = await getGoogleDriveAccount(id);
   if (!account || account.status !== "connected" || !account.refresh_token_encrypted) {
     throw new GoogleDriveAccountError("Reconnect this Google Drive account before using it.");
   }
@@ -403,20 +458,26 @@ export async function googleDriveForAccount(id: string) {
   auth.setCredentials({ refresh_token: refreshToken });
   auth.on("tokens", (tokens) => {
     if (tokens.refresh_token) {
-      getDatabase().prepare(`
-        UPDATE google_drive_accounts
-        SET refresh_token_encrypted = ?, updated_at = ? WHERE id = ?
-      `).run(encryptRefreshToken(tokens.refresh_token), new Date().toISOString(), id);
+      void getDatabase()
+        .then((database) => executeSql(
+          database,
+          `UPDATE google_drive_accounts
+           SET refresh_token_encrypted = ?, updated_at = ? WHERE id = ?`,
+          [encryptRefreshToken(tokens.refresh_token!), new Date().toISOString(), id],
+        ))
+        .catch((error) => {
+          console.error("Could not persist rotated Google Drive refresh token.", error);
+        });
     }
   });
   try {
     await auth.getAccessToken();
   } catch (error) {
-    if (isGoogleReauthorizationError(error)) markGoogleDriveAccountReconnectRequired(id);
+    if (isGoogleReauthorizationError(error)) await markGoogleDriveAccountReconnectRequired(id);
     throw error;
   }
   const client = google.drive({ version: "v3", auth });
-  const latestToken = getGoogleDriveAccount(id)?.refresh_token_encrypted ?? account.refresh_token_encrypted;
+  const latestToken = (await getGoogleDriveAccount(id))?.refresh_token_encrypted ?? account.refresh_token_encrypted;
   cache.set(id, { refreshTokenEncrypted: latestToken, client });
   return { account, client };
 }
@@ -440,15 +501,24 @@ export async function syncGoogleDriveQuota(accountId: string): Promise<QuotaSnap
       limitBytes: bytes(quota?.limit),
       syncedAt: new Date().toISOString(),
     };
-    getDatabase().prepare(`
-      UPDATE google_drive_accounts
-      SET storage_usage_bytes = @usage, storage_drive_usage_bytes = @driveUsage,
-          storage_limit_bytes = @limit, last_synced_at = @syncedAt, updated_at = @syncedAt
-      WHERE id = @id
-    `).run({ id: accountId, usage: snapshot.usageBytes, driveUsage: snapshot.driveUsageBytes, limit: snapshot.limitBytes, syncedAt: snapshot.syncedAt });
+    const database = await getDatabase();
+    await executeSql(
+      database,
+      `UPDATE google_drive_accounts
+       SET storage_usage_bytes = @usage, storage_drive_usage_bytes = @driveUsage,
+           storage_limit_bytes = @limit, last_synced_at = @syncedAt, updated_at = @syncedAt
+       WHERE id = @id`,
+      {
+        id: accountId,
+        usage: snapshot.usageBytes,
+        driveUsage: snapshot.driveUsageBytes,
+        limit: snapshot.limitBytes,
+        syncedAt: snapshot.syncedAt,
+      },
+    );
     return snapshot;
   } catch (error) {
-    if (isGoogleReauthorizationError(error)) markGoogleDriveAccountReconnectRequired(accountId);
+    if (isGoogleReauthorizationError(error)) await markGoogleDriveAccountReconnectRequired(accountId);
     throw error;
   }
 }
@@ -516,10 +586,12 @@ async function ensureChildFolder(
   parentId: string,
   folderKey: string,
 ) {
-  const database = getDatabase();
-  const cached = database.prepare(
+  const database = await getDatabase();
+  const cached = await queryOne<{ folder_id: string }>(
+    database,
     "SELECT folder_id FROM google_drive_folders WHERE account_id = ? AND folder_key = ?",
-  ).get(accountId, folderKey) as { folder_id: string } | undefined;
+    [accountId, folderKey],
+  );
   if (cached) {
     try {
       const existing = await retryGoogleRequest(() => client.files.get({
@@ -530,16 +602,22 @@ async function ensureChildFolder(
     } catch (error) {
       if (!isMissingDriveFile(error)) throw error;
     }
-    database.prepare("DELETE FROM google_drive_folders WHERE account_id = ? AND folder_key = ?").run(accountId, folderKey);
+    await executeSql(
+      database,
+      "DELETE FROM google_drive_folders WHERE account_id = ? AND folder_key = ?",
+      [accountId, folderKey],
+    );
   }
 
   const folderId = await findChildFolder(client, name, parentId) ??
     await createFolder(client, name, parentId, folderKey);
-  database.prepare(`
-    INSERT INTO google_drive_folders (account_id, folder_key, folder_id, updated_at)
-    VALUES (?, ?, ?, ?)
-    ON CONFLICT(account_id, folder_key) DO UPDATE SET folder_id = excluded.folder_id, updated_at = excluded.updated_at
-  `).run(accountId, folderKey, folderId, new Date().toISOString());
+  await executeSql(
+    database,
+    `INSERT INTO google_drive_folders (account_id, folder_key, folder_id, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(account_id, folder_key) DO UPDATE SET folder_id = excluded.folder_id, updated_at = excluded.updated_at`,
+    [accountId, folderKey, folderId, new Date().toISOString()],
+  );
   return folderId;
 }
 
@@ -580,10 +658,17 @@ export async function ensureGoogleDriveFolder(
   if (!rootId) {
     rootId = await findChildFolder(client, account.root_folder_name, "root") ??
       await createFolder(client, account.root_folder_name, "root", "root");
-    getDatabase().prepare(
+    const database = await getDatabase();
+    await executeSql(
+      database,
       "UPDATE google_drive_accounts SET root_folder_id = ?, updated_at = ? WHERE id = ?",
-    ).run(rootId, new Date().toISOString(), accountId);
-    getDatabase().prepare("DELETE FROM google_drive_folders WHERE account_id = ?").run(accountId);
+      [rootId, new Date().toISOString(), accountId],
+    );
+    await executeSql(
+      database,
+      "DELETE FROM google_drive_folders WHERE account_id = ?",
+      [accountId],
+    );
   }
 
   if (mediaKind === "thumbnail") {
@@ -699,7 +784,7 @@ export async function restrictGoogleDriveFileDownloads(accountId: string, fileId
   try {
     await setDriveFileDownloadRestriction(client, fileId);
   } catch (error) {
-    if (isGoogleReauthorizationError(error)) markGoogleDriveAccountReconnectRequired(accountId);
+    if (isGoogleReauthorizationError(error)) await markGoogleDriveAccountReconnectRequired(accountId);
     throw error;
   }
 }
@@ -729,7 +814,7 @@ export async function getGoogleDriveObject(
       },
     ));
   } catch (error) {
-    if (isGoogleReauthorizationError(error)) markGoogleDriveAccountReconnectRequired(accountId);
+    if (isGoogleReauthorizationError(error)) await markGoogleDriveAccountReconnectRequired(accountId);
     throw error;
   }
 }
@@ -745,4 +830,3 @@ export async function revokeGoogleDriveToken(account: GoogleDriveAccountRecord) 
     if (details.status && details.status !== 400 && details.status !== 401) throw error;
   }
 }
-

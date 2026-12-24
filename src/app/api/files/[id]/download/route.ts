@@ -10,7 +10,7 @@ const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}
 export async function GET(request: Request, { params }: RouteContext) {
   const { id } = await params;
   if (!uuidPattern.test(id)) return NextResponse.json({ error: "A valid file ID is required." }, { status: 400 });
-  const file = getMediaFile(id);
+  const file = await getMediaFile(id);
   if (!file || file.access_level !== "public") {
     return NextResponse.json({ error: "Public file not found." }, { status: 404 });
   }

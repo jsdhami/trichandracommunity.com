@@ -29,13 +29,13 @@ export type AdminIdentity = {
 };
 type SessionIdentity = Pick<AdminIdentity, "email" | "provider">;
 
-export function isGoogleAdminEmailAllowed(email: string) {
-  return getGoogleAdminRole(email) !== null;
+export async function isGoogleAdminEmailAllowed(email: string) {
+  return (await getGoogleAdminRole(email)) !== null;
 }
 
-export function isGoogleAdminLoginConfigured() {
+export async function isGoogleAdminLoginConfigured() {
   if (!sessionSecret() || !process.env.GOOGLE_CLIENT_ID?.trim() ||
-      !process.env.GOOGLE_CLIENT_SECRET?.trim() || !hasConfiguredGoogleAdmins()) {
+      !process.env.GOOGLE_CLIENT_SECRET?.trim() || !(await hasConfiguredGoogleAdmins())) {
     return false;
   }
   const redirectUri = process.env.GOOGLE_ADMIN_REDIRECT_URI?.trim();
@@ -51,12 +51,12 @@ export function isGoogleAdminLoginConfigured() {
   }
 }
 
-export function createAdminSession(email: string) {
+export async function createAdminSession(email: string) {
   const secret = sessionSecret();
   if (!secret) throw new Error("ADMIN_SESSION_SECRET must contain at least 32 characters.");
   const expiresAt = Math.floor(Date.now() / 1000) + sessionDurationSeconds;
   const normalizedEmail = normalizeAdminEmail(email);
-  if (!normalizedEmail || !isGoogleAdminEmailAllowed(normalizedEmail)) {
+  if (!normalizedEmail || !(await isGoogleAdminEmailAllowed(normalizedEmail))) {
     throw new Error("This Google account is not authorized to administer the site.");
   }
   const payload = Buffer.from(JSON.stringify({ expiresAt, email: normalizedEmail, provider: "google" })).toString("base64url");
@@ -103,13 +103,13 @@ export async function getAdminSession() {
   const cookieStore = await cookies();
   const identity = verifyAdminSession(cookieStore.get(adminCookieName)?.value);
   if (!identity) return null;
-  const role = getGoogleAdminRole(identity.email);
+  const role = await getGoogleAdminRole(identity.email);
   if (!role) return null;
   return {
     ...identity,
     role,
-    permissions: getGoogleAdminPermissions(identity.email),
-    profile: getAdminProfile(identity.email),
+    permissions: await getGoogleAdminPermissions(identity.email),
+    profile: await getAdminProfile(identity.email),
   };
 }
 

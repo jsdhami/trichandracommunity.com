@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { requireOwnerSession } from "@/lib/admin-api-auth";
-import { getDatabase } from "@/lib/database";
+import { getDatabase, queryOne } from "@/lib/database";
 import {
   getGoogleDriveAccount,
   GoogleDriveAccountError,
@@ -35,7 +35,7 @@ export async function PATCH(request: Request, { params }: RouteContext) {
     return NextResponse.json({ error: "Account settings are invalid." }, { status: 400 });
   }
   try {
-    updateGoogleDriveAccount(id, {
+    await updateGoogleDriveAccount(id, {
       ...(source.priority !== undefined ? { priority: Number(source.priority) } : {}),
       ...(source.enabled !== undefined ? { enabled: source.enabled } : {}),
       ...(source.rootFolderName !== undefined ? { rootFolderName: source.rootFolderName } : {}),
@@ -55,24 +55,27 @@ export async function DELETE(_request: Request, { params }: RouteContext) {
   if ("response" in authorization) return authorization.response;
   const { id } = await params;
   if (!idPattern.test(id)) return NextResponse.json({ error: "A valid account ID is required." }, { status: 400 });
-  const account = getGoogleDriveAccount(id);
+  const account = await getGoogleDriveAccount(id);
   if (!account) return NextResponse.json({ error: "Google Drive account not found." }, { status: 404 });
-  const references = getDatabase().prepare(`
-    SELECT COUNT(DISTINCT files.id) AS file_count,
-      COUNT(DISTINCT CASE WHEN content.status = 'published' THEN files.id END) AS published_file_count
-    FROM media_files AS files
-    LEFT JOIN catalog_file_references AS refs ON refs.file_id = files.id
-    LEFT JOIN catalog_items AS content ON content.section = refs.section AND content.slug = refs.slug
-    WHERE files.drive_account_id = ? AND files.status = 'ready'
-  `).get(id) as { file_count: number; published_file_count: number };
+  const database = await getDatabase();
+  const references = (await queryOne<{ file_count: number; published_file_count: number }>(
+    database,
+    `SELECT COUNT(DISTINCT files.id) AS file_count,
+       COUNT(DISTINCT CASE WHEN content.status = 'published' THEN files.id END) AS published_file_count
+     FROM media_files AS files
+     LEFT JOIN catalog_file_references AS refs ON refs.file_id = files.id
+     LEFT JOIN catalog_items AS content ON content.section = refs.section AND content.slug = refs.slug
+     WHERE files.drive_account_id = ? AND files.status = 'ready'`,
+    [id],
+  )) ?? { file_count: 0, published_file_count: 0 };
 
   try {
     await revokeGoogleDriveToken(account);
-    markGoogleDriveAccountDisconnected(id);
+    await markGoogleDriveAccountDisconnected(id);
     return NextResponse.json({
       disconnected: true,
-      retainedFiles: references.file_count,
-      publishedFilesAffected: references.published_file_count,
+      retainedFiles: Number(references.file_count),
+      publishedFilesAffected: Number(references.published_file_count),
       warning: references.file_count
         ? "Files remain in Drive and in the catalog. Add this account again with the same Google email to restore access."
         : "",

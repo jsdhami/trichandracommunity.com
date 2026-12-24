@@ -12,7 +12,7 @@ export async function GET() {
   const authorization = await requireOwnerSession();
   if ("response" in authorization) return authorization.response;
   const configured = isGoogleDriveConfigured();
-  const allAccounts = listGoogleDriveAccounts();
+  const allAccounts = await listGoogleDriveAccounts();
   let accounts = allAccounts.filter((account) => account.status !== "disconnected");
   if (configured) {
     for (const account of accounts) {
@@ -23,7 +23,7 @@ export async function GET() {
         console.warn(`Could not refresh Google Drive quota for ${account.email}.`, error);
       }
     }
-    accounts = listGoogleDriveAccounts().filter((account) => account.status !== "disconnected");
+    accounts = (await listGoogleDriveAccounts()).filter((account) => account.status !== "disconnected");
   }
 
   return NextResponse.json({

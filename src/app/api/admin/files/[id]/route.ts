@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { requireAdminPermission } from "@/lib/admin-api-auth";
-import { getDatabase } from "@/lib/database";
+import { executeSql, getDatabase, queryOne, withTransaction } from "@/lib/database";
 import {
   MediaConflictError,
   MediaNotFoundError,
@@ -44,23 +44,26 @@ export async function PATCH(request: Request, { params }: RouteContext) {
       (source.pageCount !== undefined && (!Number.isInteger(source.pageCount) || Number(source.pageCount) < 1 || Number(source.pageCount) > 100_000))) {
     return NextResponse.json({ error: "File metadata is invalid." }, { status: 400 });
   }
-  const file = getMediaFile(id);
+  const file = await getMediaFile(id);
   if (!file) return NextResponse.json({ error: "File not found." }, { status: 404 });
   if (source.pageCount !== undefined && file.mime_type !== "application/pdf") {
     return NextResponse.json({ error: "Page count is only available for PDF files." }, { status: 400 });
   }
-  getDatabase().prepare(`
-    UPDATE media_files SET alt_text = @alt, caption = @caption, title = @title,
-      description = @description, page_count = @pageCount
-    WHERE id = @id AND status = 'ready'
-  `).run({
-    id,
-    alt: typeof source.alt === "string" ? source.alt.trim().slice(0, 500) : file.alt_text,
-    caption: typeof source.caption === "string" ? source.caption.trim().slice(0, 500) : file.caption,
-    title: typeof source.title === "string" ? source.title.trim() : file.title,
-    description: typeof source.description === "string" ? source.description.trim() : file.description,
-    pageCount: typeof source.pageCount === "number" ? source.pageCount : file.page_count,
-  });
+  const database = await getDatabase();
+  await executeSql(
+    database,
+    `UPDATE media_files SET alt_text = @alt, caption = @caption, title = @title,
+       description = @description, page_count = @pageCount
+     WHERE id = @id AND status = 'ready'`,
+    {
+      id,
+      alt: typeof source.alt === "string" ? source.alt.trim().slice(0, 500) : file.alt_text,
+      caption: typeof source.caption === "string" ? source.caption.trim().slice(0, 500) : file.caption,
+      title: typeof source.title === "string" ? source.title.trim() : file.title,
+      description: typeof source.description === "string" ? source.description.trim() : file.description,
+      pageCount: typeof source.pageCount === "number" ? source.pageCount : file.page_count,
+    },
+  );
   return NextResponse.json({ saved: true });
 }
 
@@ -70,13 +73,13 @@ export async function PUT(request: Request, { params }: RouteContext) {
   if (!isGoogleDriveConfigured()) return NextResponse.json({ error: "Google Drive OAuth and token encryption are not configured on this server." }, { status: 503 });
   const { id } = await params;
   if (!uuidPattern.test(id)) return NextResponse.json({ error: "A valid file ID is required." }, { status: 400 });
-  const existing = getMediaFile(id);
+  const existing = await getMediaFile(id);
   if (!existing) return NextResponse.json({ error: "File not found." }, { status: 404 });
   const contentLength = Number(request.headers.get("content-length"));
   if (Number.isFinite(contentLength) && contentLength > maximumRequestBytes) {
     return NextResponse.json({ error: "Files must be 50 MB or smaller." }, { status: 413 });
   }
-  if (!checkUploadRateLimit()) return NextResponse.json({ error: "Upload limit reached. Try again later." }, { status: 429 });
+  if (!(await checkUploadRateLimit())) return NextResponse.json({ error: "Upload limit reached. Try again later." }, { status: 429 });
 
   let form: FormData;
   try {
@@ -108,22 +111,25 @@ export async function DELETE(_request: Request, { params }: RouteContext) {
   const { id } = await params;
   if (!uuidPattern.test(id)) return NextResponse.json({ error: "A valid file ID is required." }, { status: 400 });
 
-  const database = getDatabase();
+  const database = await getDatabase();
   let file: MediaFileRecord | undefined;
   try {
-    file = database.transaction(() => {
-      const current = database.prepare("SELECT * FROM media_files WHERE id = ?").get(id) as MediaFileRecord | undefined;
+    file = await withTransaction(database, async (transaction) => {
+      const current = await queryOne<MediaFileRecord>(transaction, "SELECT * FROM media_files WHERE id = ?", [id]);
       if (!current) throw new MediaNotFoundError("File not found.");
-      const references = database.prepare(`
-        SELECT COUNT(DISTINCT section || '/' || slug) AS count
-        FROM catalog_file_references WHERE file_id = ?
-      `).get(id) as { count: number };
-      if (references.count) {
-        throw new MediaConflictError(`This file is used by ${references.count} content record${references.count === 1 ? "" : "s"} and cannot be deleted.`);
+      const references = await queryOne<{ count: number }>(
+        transaction,
+        `SELECT COUNT(DISTINCT section || '/' || slug) AS count
+         FROM catalog_file_references WHERE file_id = ?`,
+        [id],
+      );
+      const count = Number(references?.count ?? 0);
+      if (count) {
+        throw new MediaConflictError(`This file is used by ${count} content record${count === 1 ? "" : "s"} and cannot be deleted.`);
       }
-      database.prepare("UPDATE media_files SET status = 'deleting' WHERE id = ?").run(id);
+      await executeSql(transaction, "UPDATE media_files SET status = 'deleting' WHERE id = ?", [id]);
       return current;
-    })();
+    });
   } catch (error) {
     if (error instanceof MediaNotFoundError) return NextResponse.json({ error: error.message }, { status: 404 });
     if (error instanceof MediaConflictError) return NextResponse.json({ error: error.message }, { status: 409 });
@@ -135,12 +141,14 @@ export async function DELETE(_request: Request, { params }: RouteContext) {
     await deleteGoogleDriveMediaFile(file);
   } catch (error) {
     if (error instanceof DrivePartialDeleteError) {
-      database.prepare(`
-        UPDATE media_files SET status = 'ready', thumbnail_key = NULL,
-          thumbnail_url = NULL, thumbnail_size_bytes = 0 WHERE id = ?
-      `).run(id);
+      await executeSql(
+        database,
+        `UPDATE media_files SET status = 'ready', thumbnail_key = NULL,
+           thumbnail_url = NULL, thumbnail_size_bytes = 0 WHERE id = ?`,
+        [id],
+      );
     } else {
-      database.prepare("UPDATE media_files SET status = 'ready' WHERE id = ?").run(id);
+      await executeSql(database, "UPDATE media_files SET status = 'ready' WHERE id = ?", [id]);
     }
     if (error instanceof MediaConflictError) return NextResponse.json({ error: error.message }, { status: 409 });
     if (error instanceof GoogleDriveConfigurationError || error instanceof GoogleDriveAccountError) {
@@ -151,10 +159,10 @@ export async function DELETE(_request: Request, { params }: RouteContext) {
   }
 
   try {
-    database.transaction(() => {
-      database.prepare("DELETE FROM media_files WHERE id = ? AND status = 'deleting'").run(id);
-      recordMediaEvent(id, "delete");
-    })();
+    await withTransaction(database, async (transaction) => {
+      await executeSql(transaction, "DELETE FROM media_files WHERE id = ? AND status = 'deleting'", [id]);
+      await recordMediaEvent(id, "delete", transaction);
+    });
   } catch (error) {
     console.error("Google Drive file was removed, but its metadata could not be deleted.", error);
     return NextResponse.json({ error: "The Drive object was removed, but its file record could not be deleted. Retry removal." }, { status: 500 });

@@ -30,7 +30,7 @@ export async function GET(request: Request) {
   }
 
   try {
-    const result = listMediaFiles({
+    const result = await listMediaFiles({
       query,
       category,
       accountId,
@@ -38,17 +38,19 @@ export async function GET(request: Request) {
       page,
       pageSize,
     });
+    const providerConfigured = isGoogleDriveConfigured();
+    const allAccounts = await listGoogleDriveAccounts();
     return NextResponse.json({
       ...result,
       page,
       pageSize,
       totalPages: Math.ceil(result.total / pageSize),
-      stats: getMediaStorageStats(),
-      configured: isGoogleDriveConfigured() && listGoogleDriveAccounts().some((account) =>
+      stats: await getMediaStorageStats(),
+      configured: providerConfigured && allAccounts.some((account) =>
         account.enabled && account.status === "connected",
       ),
-      providerConfigured: isGoogleDriveConfigured(),
-      accounts: listGoogleDriveAccounts().filter((account) => account.status !== "disconnected").map((account) => ({
+      providerConfigured,
+      accounts: allAccounts.filter((account) => account.status !== "disconnected").map((account) => ({
         id: account.id,
         email: account.email,
         status: account.status,

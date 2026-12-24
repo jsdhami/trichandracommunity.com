@@ -42,12 +42,12 @@ export async function GET(request: Request) {
   if (!statePattern.test(state)) return adminRedirect(request, "google-invalid-state");
   const cookieStore = await cookies();
   const stateCookie = cookieStore.get(googleOAuthStateCookieName(state))?.value;
-  if (!verifyGoogleOAuthStateCookie(state, stateCookie) || !consumeOAuthState(state)) {
+  if (!verifyGoogleOAuthStateCookie(state, stateCookie) || !(await consumeOAuthState(state))) {
     return adminRedirect(request, "google-invalid-state", state);
   }
   if (params.has("error")) return adminRedirect(request, "google-denied", state);
   if (!code || code.length > 4096) return adminRedirect(request, "google-failed", state);
-  if (!isGoogleAdminLoginConfigured()) return adminRedirect(request, "google-setup-required", state);
+  if (!(await isGoogleAdminLoginConfigured())) return adminRedirect(request, "google-setup-required", state);
 
   try {
     const oauth = createGoogleAdminOAuthClient();
@@ -59,12 +59,12 @@ export async function GET(request: Request) {
     });
     const claims = ticket.getPayload();
     const email = claims?.email?.trim().toLowerCase();
-    if (!email || claims?.email_verified !== true || !isGoogleAdminEmailAllowed(email)) {
+    if (!email || claims?.email_verified !== true || !(await isGoogleAdminEmailAllowed(email))) {
       return adminRedirect(request, "google-not-authorized", state);
     }
 
-    syncGoogleAdminProfile(email, claims.name, claims.picture);
-    const { token, maxAge } = createAdminSession(email);
+    await syncGoogleAdminProfile(email, claims.name, claims.picture);
+    const { token, maxAge } = await createAdminSession(email);
     const response = adminRedirect(request, "google-signed-in", state);
     response.cookies.set(adminCookieName, token, {
       httpOnly: true,

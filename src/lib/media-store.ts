@@ -1,4 +1,4 @@
-import { getDatabase } from "@/lib/database";
+import { executeSql, getDatabase, queryAll, queryOne, type SqlExecutor } from "@/lib/database";
 import type { MediaAsset } from "@/lib/content-model";
 
 export type MediaCategory =
@@ -108,11 +108,16 @@ export function toMediaAsset(
   };
 }
 
-export function getMediaFile(id: string) {
-  return getDatabase().prepare("SELECT * FROM media_files WHERE id = ? AND status = 'ready'").get(id) as MediaFileRecord | undefined;
+export async function getMediaFile(id: string, executor?: SqlExecutor) {
+  const database = executor ?? await getDatabase();
+  return queryOne<MediaFileRecord>(
+    database,
+    "SELECT * FROM media_files WHERE id = ? AND status = 'ready'",
+    [id],
+  );
 }
 
-export function listMediaFiles(filters: MediaFileFilters) {
+export async function listMediaFiles(filters: MediaFileFilters) {
   const where: string[] = ["media_files.status = 'ready'"];
   const parameters: Record<string, string | number> = {};
   const query = filters.query.trim().replace(/[\\%_]/g, "\\$&");
@@ -132,82 +137,108 @@ export function listMediaFiles(filters: MediaFileFilters) {
   if (filters.type === "pdfs") where.push("media_files.mime_type = 'application/pdf'");
 
   const clause = `WHERE ${where.join(" AND ")}`;
-  const database = getDatabase();
-  const total = (database.prepare(`SELECT COUNT(*) AS count FROM media_files ${clause}`).get(parameters) as { count: number }).count;
-  const files = database.prepare(`
-    SELECT media_files.*, google_drive_accounts.email AS account_email,
-      (SELECT COUNT(DISTINCT section || '/' || slug) FROM catalog_file_references WHERE file_id = media_files.id) AS usage_count
-    FROM media_files
-    LEFT JOIN google_drive_accounts ON google_drive_accounts.id = media_files.drive_account_id
-    ${clause}
-    ORDER BY uploaded_at DESC
-    LIMIT @limit OFFSET @offset
-  `).all({ ...parameters, limit: filters.pageSize, offset: (filters.page - 1) * filters.pageSize }) as Array<MediaFileRecord & { usage_count: number; account_email: string | null }>;
+  const database = await getDatabase();
+  const totalRow = await queryOne<{ count: number }>(
+    database,
+    `SELECT COUNT(*) AS count FROM media_files ${clause}`,
+    parameters,
+  );
+  const total = Number(totalRow?.count ?? 0);
+  const files = await queryAll<MediaFileRecord & { usage_count: number; account_email: string | null }>(
+    database,
+    `SELECT media_files.*, google_drive_accounts.email AS account_email,
+       (SELECT COUNT(DISTINCT section || '/' || slug) FROM catalog_file_references WHERE file_id = media_files.id) AS usage_count
+     FROM media_files
+     LEFT JOIN google_drive_accounts ON google_drive_accounts.id = media_files.drive_account_id
+     ${clause}
+     ORDER BY uploaded_at DESC
+     LIMIT @limit OFFSET @offset`,
+    { ...parameters, limit: filters.pageSize, offset: (filters.page - 1) * filters.pageSize },
+  );
   return {
     files: files.map((file) => ({
       ...toMediaAsset(file),
-      usageCount: file.usage_count,
+      usageCount: Number(file.usage_count ?? 0),
       accountEmail: file.account_email ?? null,
     })),
     total,
   };
 }
 
-export function getMediaStorageStats(): MediaStorageStats {
-  const database = getDatabase();
-  const row = database.prepare(`
-    SELECT
-      COUNT(*) AS file_count,
-      COALESCE(SUM(size_bytes + thumbnail_size_bytes), 0) AS total_bytes,
-      SUM(CASE WHEN mime_type LIKE 'image/%' THEN 1 ELSE 0 END) AS image_count,
-      COALESCE(SUM(CASE WHEN mime_type LIKE 'image/%' THEN size_bytes + thumbnail_size_bytes ELSE 0 END), 0) AS image_bytes,
-      SUM(CASE WHEN mime_type = 'application/pdf' THEN 1 ELSE 0 END) AS pdf_count,
-      COALESCE(SUM(CASE WHEN mime_type = 'application/pdf' THEN size_bytes ELSE 0 END), 0) AS pdf_bytes
-    FROM media_files WHERE status = 'ready'
-  `).get() as {
+export async function getMediaStorageStats(): Promise<MediaStorageStats> {
+  const database = await getDatabase();
+  const row = await queryOne<{
     file_count: number;
     total_bytes: number;
     image_count: number | null;
     image_bytes: number;
     pdf_count: number | null;
     pdf_bytes: number;
-  };
-  const events = database.prepare(`
-    SELECT
-      SUM(CASE WHEN action IN ('upload', 'replace') THEN 1 ELSE 0 END) AS uploads,
-      SUM(CASE WHEN action = 'download' THEN 1 ELSE 0 END) AS downloads
-    FROM media_file_events
-  `).get() as { uploads: number | null; downloads: number | null };
+  }>(
+    database,
+    `SELECT
+       COUNT(*) AS file_count,
+       COALESCE(SUM(size_bytes + thumbnail_size_bytes), 0) AS total_bytes,
+       SUM(CASE WHEN mime_type LIKE 'image/%' THEN 1 ELSE 0 END) AS image_count,
+       COALESCE(SUM(CASE WHEN mime_type LIKE 'image/%' THEN size_bytes + thumbnail_size_bytes ELSE 0 END), 0) AS image_bytes,
+       SUM(CASE WHEN mime_type = 'application/pdf' THEN 1 ELSE 0 END) AS pdf_count,
+       COALESCE(SUM(CASE WHEN mime_type = 'application/pdf' THEN size_bytes ELSE 0 END), 0) AS pdf_bytes
+     FROM media_files WHERE status = 'ready'`,
+  );
+  const events = await queryOne<{ uploads: number | null; downloads: number | null }>(
+    database,
+    `SELECT
+       SUM(CASE WHEN action IN ('upload', 'replace') THEN 1 ELSE 0 END) AS uploads,
+       SUM(CASE WHEN action = 'download' THEN 1 ELSE 0 END) AS downloads
+     FROM media_file_events`,
+  );
   return {
-    fileCount: row.file_count,
-    totalBytes: row.total_bytes,
-    imageCount: row.image_count ?? 0,
-    imageBytes: row.image_bytes,
-    pdfCount: row.pdf_count ?? 0,
-    pdfBytes: row.pdf_bytes,
-    uploads: events.uploads ?? 0,
-    downloads: events.downloads ?? 0,
+    fileCount: Number(row?.file_count ?? 0),
+    totalBytes: Number(row?.total_bytes ?? 0),
+    imageCount: Number(row?.image_count ?? 0),
+    imageBytes: Number(row?.image_bytes ?? 0),
+    pdfCount: Number(row?.pdf_count ?? 0),
+    pdfBytes: Number(row?.pdf_bytes ?? 0),
+    uploads: Number(events?.uploads ?? 0),
+    downloads: Number(events?.downloads ?? 0),
   };
 }
 
-export function recordMediaEvent(fileId: string, action: "upload" | "download" | "delete" | "replace") {
-  getDatabase().prepare("INSERT INTO media_file_events (file_id, action, occurred_at) VALUES (?, ?, ?)")
-    .run(fileId, action, new Date().toISOString());
+export async function recordMediaEvent(
+  fileId: string,
+  action: "upload" | "download" | "delete" | "replace",
+  executor?: SqlExecutor,
+) {
+  const database = executor ?? await getDatabase();
+  await executeSql(
+    database,
+    "INSERT INTO media_file_events (file_id, action, occurred_at) VALUES (?, ?, ?)",
+    [fileId, action, new Date().toISOString()],
+  );
 }
 
-export function checkUploadRateLimit() {
-  const database = getDatabase();
+export async function checkUploadRateLimit() {
+  const database = await getDatabase();
   const now = new Date();
-  database.prepare("DELETE FROM media_upload_attempts WHERE attempted_at < ?")
-    .run(new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString());
-  database.prepare("INSERT INTO media_upload_attempts (attempted_at) VALUES (?)").run(now.toISOString());
-  const counts = database.prepare(`
-    SELECT
-      SUM(CASE WHEN attempted_at >= @tenMinutesAgo THEN 1 ELSE 0 END) AS recent,
-      COUNT(*) AS daily
-    FROM media_upload_attempts
-  `).get({
-    tenMinutesAgo: new Date(now.getTime() - 10 * 60 * 1000).toISOString(),
-  }) as { recent: number | null; daily: number };
-  return (counts.recent ?? 0) <= 20 && counts.daily <= 100;
+  await executeSql(
+    database,
+    "DELETE FROM media_upload_attempts WHERE attempted_at < ?",
+    [new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString()],
+  );
+  await executeSql(
+    database,
+    "INSERT INTO media_upload_attempts (attempted_at) VALUES (?)",
+    [now.toISOString()],
+  );
+  const counts = await queryOne<{ recent: number | null; daily: number }>(
+    database,
+    `SELECT
+       SUM(CASE WHEN attempted_at >= @tenMinutesAgo THEN 1 ELSE 0 END) AS recent,
+       COUNT(*) AS daily
+     FROM media_upload_attempts`,
+    {
+      tenMinutesAgo: new Date(now.getTime() - 10 * 60 * 1000).toISOString(),
+    },
+  );
+  return Number(counts?.recent ?? 0) <= 20 && Number(counts?.daily ?? 0) <= 100;
 }

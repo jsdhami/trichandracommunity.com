@@ -35,7 +35,7 @@ export async function POST(request: Request) {
   try {
     const state = createOAuthState();
     const authorizationUrl = googleDriveAuthorizationUrl(state, loginHint);
-    saveOAuthState(state);
+    await saveOAuthState(state);
     const response = NextResponse.json({ authorizationUrl });
     response.cookies.set(googleOAuthStateCookieName(state), hashOAuthState(state), {
       httpOnly: true,

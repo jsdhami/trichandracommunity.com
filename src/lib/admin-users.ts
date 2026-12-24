@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { getDatabase } from "@/lib/database";
+import { executeSql, getDatabase, queryAll, queryOne, withTransaction } from "@/lib/database";
 
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const legacyMigrationKey = "legacy_admin_editors_v1";
@@ -82,32 +82,45 @@ export function parseAdminPermissions(value: unknown): AdminPermission[] {
   return adminPermissions.filter((permission) => permissions.includes(permission));
 }
 
-function saveProfile(email: string, profile: AdminProfileInput) {
-  getDatabase().prepare(`
-    INSERT INTO admin_profiles (email, display_name, title, bio, avatar_url, updated_at)
-    VALUES (@email, @displayName, @title, @bio, @avatarUrl, @updatedAt)
-    ON CONFLICT(email) DO UPDATE SET
-      display_name = excluded.display_name,
-      title = excluded.title,
-      bio = excluded.bio,
-      avatar_url = excluded.avatar_url,
-      updated_at = excluded.updated_at
-  `).run({ email, ...profile, updatedAt: new Date().toISOString() });
+async function saveProfile(email: string, profile: AdminProfileInput) {
+  const database = await getDatabase();
+  await executeSql(
+    database,
+    `INSERT INTO admin_profiles (email, display_name, title, bio, avatar_url, updated_at)
+     VALUES (@email, @displayName, @title, @bio, @avatarUrl, @updatedAt)
+     ON CONFLICT(email) DO UPDATE SET
+       display_name = excluded.display_name,
+       title = excluded.title,
+       bio = excluded.bio,
+       avatar_url = excluded.avatar_url,
+       updated_at = excluded.updated_at`,
+    {
+      email,
+      displayName: profile.displayName,
+      title: profile.title,
+      bio: profile.bio,
+      avatarUrl: profile.avatarUrl,
+      updatedAt: new Date().toISOString(),
+    },
+  );
 }
 
-export function getAdminProfile(email: string): AdminProfile {
+export async function getAdminProfile(email: string): Promise<AdminProfile> {
   const normalizedEmail = normalizeAdminEmail(email);
   if (!normalizedEmail) throw new Error("A valid admin email is required to load a profile.");
-  const profile = getDatabase().prepare(`
-    SELECT display_name, title, bio, avatar_url, updated_at
-    FROM admin_profiles WHERE email = ? COLLATE NOCASE
-  `).get(normalizedEmail) as {
+  const database = await getDatabase();
+  const profile = await queryOne<{
     display_name: string;
     title: string;
     bio: string;
     avatar_url: string;
     updated_at: string;
-  } | undefined;
+  }>(
+    database,
+    `SELECT display_name, title, bio, avatar_url, updated_at
+     FROM admin_profiles WHERE email = ? COLLATE NOCASE`,
+    [normalizedEmail],
+  );
   return {
     email: normalizedEmail,
     displayName: profile?.display_name ?? "",
@@ -118,14 +131,14 @@ export function getAdminProfile(email: string): AdminProfile {
   };
 }
 
-export function updateAdminProfile(email: string, profile: AdminProfileInput): AdminProfile {
+export async function updateAdminProfile(email: string, profile: AdminProfileInput): Promise<AdminProfile> {
   const normalizedEmail = normalizeAdminEmail(email);
   if (!normalizedEmail) throw new Error("A valid admin email is required to update a profile.");
-  saveProfile(normalizedEmail, profile);
+  await saveProfile(normalizedEmail, profile);
   return getAdminProfile(normalizedEmail);
 }
 
-export function syncGoogleAdminProfile(email: string, displayName: unknown, avatarUrl: unknown) {
+export async function syncGoogleAdminProfile(email: string, displayName: unknown, avatarUrl: unknown) {
   const normalizedEmail = normalizeAdminEmail(email);
   if (!normalizedEmail) return;
   const rawName = typeof displayName === "string" ? displayName.trim().slice(0, 80) : "";
@@ -134,19 +147,23 @@ export function syncGoogleAdminProfile(email: string, displayName: unknown, avat
     const profile = validateAdminProfile({ displayName: "", title: "", bio: "", avatarUrl });
     if (typeof profile !== "string") safeAvatar = profile.avatarUrl;
   }
-  const database = getDatabase();
+  const database = await getDatabase();
   const now = new Date().toISOString();
-  database.prepare(`
-    INSERT OR IGNORE INTO admin_profiles (email, display_name, avatar_url, updated_at)
-    VALUES (?, ?, ?, ?)
-  `).run(normalizedEmail, rawName, safeAvatar, now);
-  database.prepare(`
-    UPDATE admin_profiles SET
-      display_name = CASE WHEN display_name = '' THEN ? ELSE display_name END,
-      avatar_url = CASE WHEN avatar_url = '' THEN ? ELSE avatar_url END,
-      updated_at = ?
-    WHERE email = ? COLLATE NOCASE
-  `).run(rawName, safeAvatar, now, normalizedEmail);
+  await executeSql(
+    database,
+    `INSERT OR IGNORE INTO admin_profiles (email, display_name, avatar_url, updated_at)
+     VALUES (?, ?, ?, ?)`,
+    [normalizedEmail, rawName, safeAvatar, now],
+  );
+  await executeSql(
+    database,
+    `UPDATE admin_profiles SET
+       display_name = CASE WHEN display_name = '' THEN ? ELSE display_name END,
+       avatar_url = CASE WHEN avatar_url = '' THEN ? ELSE avatar_url END,
+       updated_at = ?
+     WHERE email = ? COLLATE NOCASE`,
+    [rawName, safeAvatar, now, normalizedEmail],
+  );
 }
 
 function legacyAdminEmails() {
@@ -162,67 +179,89 @@ export function getConfiguredOwnerEmail() {
   return normalizeAdminEmail(process.env.ADMIN_SUPERADMIN_EMAIL) ?? legacyAdminEmails()[0] ?? null;
 }
 
-function migrateLegacyEditors() {
-  const database = getDatabase();
-  const migrated = database.prepare("SELECT value FROM app_metadata WHERE key = ?").get(legacyMigrationKey);
+async function migrateLegacyEditors() {
+  const database = await getDatabase();
+  const migrated = await queryOne(
+    database,
+    "SELECT value FROM app_metadata WHERE key = ?",
+    [legacyMigrationKey],
+  );
   if (migrated) return;
 
   const ownerEmail = getConfiguredOwnerEmail();
   const now = new Date().toISOString();
-  const insert = database.prepare(`
-    INSERT OR IGNORE INTO admin_editor_accounts (id, email, status, created_by_email, created_at)
-    VALUES (?, ?, 'active', ?, ?)
-  `);
-  database.transaction(() => {
+  await withTransaction(database, async (transaction) => {
     for (const email of legacyAdminEmails()) {
-      if (email !== ownerEmail) insert.run(randomUUID(), email, ownerEmail, now);
+      if (email !== ownerEmail) {
+        await executeSql(
+          transaction,
+          `INSERT OR IGNORE INTO admin_editor_accounts (id, email, status, created_by_email, created_at)
+           VALUES (?, ?, 'active', ?, ?)`,
+          [randomUUID(), email, ownerEmail, now],
+        );
+      }
     }
-    database.prepare("INSERT OR IGNORE INTO app_metadata (key, value) VALUES (?, 'done')").run(legacyMigrationKey);
-  })();
+    await executeSql(
+      transaction,
+      "INSERT OR IGNORE INTO app_metadata (key, value) VALUES (?, 'done')",
+      [legacyMigrationKey],
+    );
+  });
 }
 
-export function getGoogleAdminRole(email: string): AdminRole | null {
+export async function getGoogleAdminRole(email: string): Promise<AdminRole | null> {
   const normalizedEmail = normalizeAdminEmail(email);
   if (!normalizedEmail) return null;
-  migrateLegacyEditors();
+  await migrateLegacyEditors();
   if (normalizedEmail === getConfiguredOwnerEmail()) return "owner";
-  const editor = getDatabase().prepare(`
-    SELECT 1 FROM admin_editor_accounts
-    WHERE email = ? COLLATE NOCASE AND status = 'active'
-  `).get(normalizedEmail);
+  const database = await getDatabase();
+  const editor = await queryOne(
+    database,
+    `SELECT 1 FROM admin_editor_accounts
+     WHERE email = ? COLLATE NOCASE AND status = 'active'`,
+    [normalizedEmail],
+  );
   return editor ? "editor" : null;
 }
 
-export function getGoogleAdminPermissions(email: string): AdminPermission[] {
+export async function getGoogleAdminPermissions(email: string): Promise<AdminPermission[]> {
   const normalizedEmail = normalizeAdminEmail(email);
   if (!normalizedEmail) return [];
-  migrateLegacyEditors();
+  await migrateLegacyEditors();
   if (normalizedEmail === getConfiguredOwnerEmail()) return [...adminPermissions];
-  const editor = getDatabase().prepare(`
-    SELECT permissions_json FROM admin_editor_accounts
-    WHERE email = ? COLLATE NOCASE AND status = 'active'
-  `).get(normalizedEmail) as { permissions_json: string } | undefined;
+  const database = await getDatabase();
+  const editor = await queryOne<{ permissions_json: string }>(
+    database,
+    `SELECT permissions_json FROM admin_editor_accounts
+     WHERE email = ? COLLATE NOCASE AND status = 'active'`,
+    [normalizedEmail],
+  );
   return editor ? parseAdminPermissions(editor.permissions_json) : [];
 }
 
-export function hasConfiguredGoogleAdmins() {
-  migrateLegacyEditors();
+export async function hasConfiguredGoogleAdmins() {
+  await migrateLegacyEditors();
   if (getConfiguredOwnerEmail()) return true;
-  const activeEditor = getDatabase().prepare(`
-    SELECT 1 FROM admin_editor_accounts WHERE status = 'active' LIMIT 1
-  `).get();
+  const database = await getDatabase();
+  const activeEditor = await queryOne(
+    database,
+    "SELECT 1 FROM admin_editor_accounts WHERE status = 'active' LIMIT 1",
+  );
   return !!activeEditor;
 }
 
-export function listAdminEditors(): AdminEditorAccount[] {
-  migrateLegacyEditors();
+export async function listAdminEditors(): Promise<AdminEditorAccount[]> {
+  await migrateLegacyEditors();
   const ownerEmail = getConfiguredOwnerEmail();
-  return getDatabase().prepare(`
-    SELECT id, email, status, permissions_json, created_by_email, created_at
-    FROM admin_editor_accounts
-    WHERE (? IS NULL OR email <> ? COLLATE NOCASE)
-    ORDER BY status, email COLLATE NOCASE
-  `).all(ownerEmail, ownerEmail) as AdminEditorAccount[];
+  const database = await getDatabase();
+  return queryAll<AdminEditorAccount>(
+    database,
+    `SELECT id, email, status, permissions_json, created_by_email, created_at
+     FROM admin_editor_accounts
+     WHERE (? IS NULL OR email <> ? COLLATE NOCASE)
+     ORDER BY status, email COLLATE NOCASE`,
+    [ownerEmail, ownerEmail],
+  );
 }
 
 export class AdminEditorConflictError extends Error {
@@ -232,18 +271,20 @@ export class AdminEditorConflictError extends Error {
   }
 }
 
-export function createAdminEditor(email: string, createdByEmail: string | null) {
+export async function createAdminEditor(email: string, createdByEmail: string | null) {
   const normalizedEmail = normalizeAdminEmail(email);
   if (!normalizedEmail) throw new AdminEditorConflictError("Enter a valid editor email address.");
   if (normalizedEmail === getConfiguredOwnerEmail()) {
     throw new AdminEditorConflictError("The owner account cannot be added as an editor.");
   }
-  migrateLegacyEditors();
+  await migrateLegacyEditors();
 
-  const database = getDatabase();
-  const existing = database.prepare(`
-    SELECT id, status FROM admin_editor_accounts WHERE email = ? COLLATE NOCASE
-  `).get(normalizedEmail) as { id: string; status: "active" | "disabled" } | undefined;
+  const database = await getDatabase();
+  const existing = await queryOne<{ id: string; status: "active" | "disabled" }>(
+    database,
+    "SELECT id, status FROM admin_editor_accounts WHERE email = ? COLLATE NOCASE",
+    [normalizedEmail],
+  );
   if (existing?.status === "active") {
     throw new AdminEditorConflictError("This Google account already has editor access.");
   }
@@ -251,56 +292,82 @@ export function createAdminEditor(email: string, createdByEmail: string | null) 
   const now = new Date().toISOString();
   const id = existing?.id ?? randomUUID();
   if (existing) {
-    database.prepare(`
-      UPDATE admin_editor_accounts
-      SET status = 'active', created_by_email = ?, created_at = ?
-      WHERE id = ?
-    `).run(createdByEmail, now, id);
+    await executeSql(
+      database,
+      `UPDATE admin_editor_accounts
+       SET status = 'active', created_by_email = ?, created_at = ?
+       WHERE id = ?`,
+      [createdByEmail, now, id],
+    );
   } else {
-    database.prepare(`
-      INSERT INTO admin_editor_accounts (id, email, status, created_by_email, created_at)
-      VALUES (?, ?, 'active', ?, ?)
-    `).run(id, normalizedEmail, createdByEmail, now);
+    await executeSql(
+      database,
+      `INSERT INTO admin_editor_accounts (id, email, status, created_by_email, created_at)
+       VALUES (?, ?, 'active', ?, ?)`,
+      [id, normalizedEmail, createdByEmail, now],
+    );
   }
-  return database.prepare(`
-    SELECT id, email, status, permissions_json, created_by_email, created_at
-    FROM admin_editor_accounts WHERE id = ?
-  `).get(id) as AdminEditorAccount;
+  return (await queryOne<AdminEditorAccount>(
+    database,
+    `SELECT id, email, status, permissions_json, created_by_email, created_at
+     FROM admin_editor_accounts WHERE id = ?`,
+    [id],
+  )) as AdminEditorAccount;
 }
 
-export function updateAdminEditor(
+export async function updateAdminEditor(
   id: string,
   profile: AdminProfileInput,
   permissions: AdminPermission[],
-): AdminEditorAccount | null {
-  const database = getDatabase();
-  const editor = database.prepare("SELECT email FROM admin_editor_accounts WHERE id = ?").get(id) as { email: string } | undefined;
+): Promise<AdminEditorAccount | null> {
+  const database = await getDatabase();
+  const editor = await queryOne<{ email: string }>(
+    database,
+    "SELECT email FROM admin_editor_accounts WHERE id = ?",
+    [id],
+  );
   if (!editor) return null;
-  const transaction = database.transaction(() => {
-    database.prepare(`
-      UPDATE admin_editor_accounts SET permissions_json = ? WHERE id = ?
-    `).run(JSON.stringify(permissions), id);
-    database.prepare(`
-      INSERT INTO admin_profiles (email, display_name, title, bio, avatar_url, updated_at)
-      VALUES (@email, @displayName, @title, @bio, @avatarUrl, @updatedAt)
-      ON CONFLICT(email) DO UPDATE SET
-        display_name = excluded.display_name,
-        title = excluded.title,
-        bio = excluded.bio,
-        avatar_url = excluded.avatar_url,
-        updated_at = excluded.updated_at
-    `).run({ email: editor.email, ...profile, updatedAt: new Date().toISOString() });
+  await withTransaction(database, async (transaction) => {
+    await executeSql(
+      transaction,
+      "UPDATE admin_editor_accounts SET permissions_json = ? WHERE id = ?",
+      [JSON.stringify(permissions), id],
+    );
+    await executeSql(
+      transaction,
+      `INSERT INTO admin_profiles (email, display_name, title, bio, avatar_url, updated_at)
+       VALUES (@email, @displayName, @title, @bio, @avatarUrl, @updatedAt)
+       ON CONFLICT(email) DO UPDATE SET
+         display_name = excluded.display_name,
+         title = excluded.title,
+         bio = excluded.bio,
+         avatar_url = excluded.avatar_url,
+         updated_at = excluded.updated_at`,
+      {
+        email: editor.email,
+        displayName: profile.displayName,
+        title: profile.title,
+        bio: profile.bio,
+        avatarUrl: profile.avatarUrl,
+        updatedAt: new Date().toISOString(),
+      },
+    );
   });
-  transaction();
-  return database.prepare(`
-    SELECT id, email, status, permissions_json, created_by_email, created_at
-    FROM admin_editor_accounts WHERE id = ?
-  `).get(id) as AdminEditorAccount;
+  return (await queryOne<AdminEditorAccount>(
+    database,
+    `SELECT id, email, status, permissions_json, created_by_email, created_at
+     FROM admin_editor_accounts WHERE id = ?`,
+    [id],
+  )) ?? null;
 }
 
-export function disableAdminEditor(id: string) {
-  return getDatabase().prepare(`
-    UPDATE admin_editor_accounts SET status = 'disabled'
-    WHERE id = ? AND email <> COALESCE(?, '') COLLATE NOCASE AND status = 'active'
-  `).run(id, getConfiguredOwnerEmail()).changes > 0;
+export async function disableAdminEditor(id: string) {
+  const database = await getDatabase();
+  const result = await executeSql(
+    database,
+    `UPDATE admin_editor_accounts SET status = 'disabled'
+     WHERE id = ? AND email <> COALESCE(?, '') COLLATE NOCASE AND status = 'active'`,
+    [id, getConfiguredOwnerEmail()],
+  );
+  return result.rowsAffected > 0;
 }

@@ -18,7 +18,7 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ se
   } catch {
     return NextResponse.json({ error: "Request body must be valid JSON." }, { status: 400 });
   }
-  const current = getCatalogEntries(section, true).find((item) => item.slug === slug);
+  const current = (await getCatalogEntries(section, true)).find((item) => item.slug === slug);
   if (!current) return NextResponse.json({ error: "Catalog item not found." }, { status: 404 });
   const merged = body && typeof body === "object" && !Array.isArray(body)
     ? { ...current, ...(body as Record<string, unknown>), section, slug }
@@ -26,7 +26,7 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ se
   const entry = validateCatalogInput(merged, current);
   if (typeof entry === "string") return NextResponse.json({ error: entry }, { status: 400 });
   try {
-    if (!updateCatalogEntry(section, slug, entry)) return NextResponse.json({ error: "Catalog item not found." }, { status: 404 });
+    if (!(await updateCatalogEntry(section, slug, entry))) return NextResponse.json({ error: "Catalog item not found." }, { status: 404 });
     revalidatePath(`/${section}`);
     revalidatePath(`/${section}/${slug}`);
     return NextResponse.json({ entry: { ...entry, updated: new Date().toISOString(), published: entry.status === "published" } });
@@ -43,7 +43,7 @@ export async function DELETE(_request: Request, { params }: { params: Promise<{ 
   const { section, slug } = await params;
   if (!catalog[section]) return NextResponse.json({ error: "Choose a valid content section." }, { status: 400 });
   try {
-    if (!deleteCatalogEntry(section, slug)) return NextResponse.json({ error: "Catalog item not found." }, { status: 404 });
+    if (!(await deleteCatalogEntry(section, slug))) return NextResponse.json({ error: "Catalog item not found." }, { status: 404 });
     revalidatePath(`/${section}`);
     revalidatePath(`/${section}/${slug}`);
     return NextResponse.json({ deleted: true });

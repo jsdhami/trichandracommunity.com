@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import sharp from "sharp";
-import { getDatabase } from "@/lib/database";
+import { executeSql, getDatabase, queryOne, withTransaction } from "@/lib/database";
 import { refreshCatalogMediaReferences } from "@/lib/catalog-store";
 import {
   deleteGoogleDriveObject,
@@ -22,9 +22,9 @@ import {
 import {
   getMediaFile,
   recordMediaEvent,
+  toMediaAsset,
   type MediaCategory,
   type MediaFileRecord,
-  toMediaAsset,
 } from "@/lib/media-store";
 import type { MediaAsset } from "@/lib/content-model";
 
@@ -125,22 +125,25 @@ async function uploadToEligibleAccount(input: {
   category: MediaCategory;
   accessLevel: "public" | "private";
 }) {
-  const accounts = listGoogleDriveAccounts().filter((account) =>
+  const accounts = (await listGoogleDriveAccounts()).filter((account) =>
     account.status === "connected" && account.enabled,
   );
   if (!accounts.length) {
     throw new DriveAllocationError("Connect and enable a Google Drive account before uploading files.");
   }
 
+  const database = await getDatabase();
   const requiredBytes = input.body.length + (input.thumbnailBuffer?.length ?? 0);
   let capacityCount = 0;
   let finalError: unknown;
   for (const savedAccount of accounts) {
     try {
       await syncGoogleDriveQuota(savedAccount.id);
-      const currentAccount = getDatabase().prepare(
+      const currentAccount = await queryOne<GoogleDriveAccountRecord>(
+        database,
         "SELECT * FROM google_drive_accounts WHERE id = ?",
-      ).get(savedAccount.id) as GoogleDriveAccountRecord | undefined;
+        [savedAccount.id],
+      );
       if (!currentAccount || currentAccount.status !== "connected" || !hasCapacity(currentAccount, requiredBytes)) continue;
       capacityCount += 1;
 
@@ -193,7 +196,7 @@ async function uploadToEligibleAccount(input: {
     } catch (error) {
       finalError = error;
       if (isGoogleReauthorizationError(error)) {
-        markGoogleDriveAccountReconnectRequired(savedAccount.id);
+        await markGoogleDriveAccountReconnectRequired(savedAccount.id);
         continue;
       }
       if (isStorageQuotaError(error)) continue;
@@ -236,7 +239,7 @@ export async function uploadMediaFile(
     throw new MediaValidationError("Images must be 12 MB or smaller.");
   }
 
-  const existing = replaceId ? getMediaFile(replaceId) : undefined;
+  const existing = replaceId ? await getMediaFile(replaceId) : undefined;
   if (replaceId && !existing) throw new MediaNotFoundError("The file to replace could not be found.");
   if (existing && (existing.mime_type.startsWith("image/") !== detectedMime.startsWith("image/") ||
       existing.access_level !== accessLevel)) {
@@ -244,19 +247,21 @@ export async function uploadMediaFile(
   }
 
   const sha256 = createHash("sha256").update(buffer).digest("hex");
-  const existingAccount = existing?.drive_account_id ? getGoogleDriveAccount(existing.drive_account_id) : undefined;
+  const existingAccount = existing?.drive_account_id ? await getGoogleDriveAccount(existing.drive_account_id) : undefined;
   if (existing?.provider === "google-drive" && existing.sha256 === sha256 && existingAccount?.status === "connected") {
     return { asset: toMediaAsset(existing), reused: true };
   }
-  const database = getDatabase();
-  const duplicate = database.prepare(`
-    SELECT files.* FROM media_files AS files
-    INNER JOIN google_drive_accounts AS accounts ON accounts.id = files.drive_account_id
-    WHERE files.provider = 'google-drive' AND files.sha256 = @sha256 AND files.mime_type = @mimeType
-      AND files.access_level = @accessLevel AND files.status = 'ready' AND accounts.status = 'connected'
-      AND (@replaceId IS NULL OR files.id != @replaceId)
-    LIMIT 1
-  `).get({ sha256, mimeType: detectedMime, accessLevel, replaceId: replaceId ?? null }) as MediaFileRecord | undefined;
+  const database = await getDatabase();
+  const duplicate = await queryOne<MediaFileRecord>(
+    database,
+    `SELECT files.* FROM media_files AS files
+     INNER JOIN google_drive_accounts AS accounts ON accounts.id = files.drive_account_id
+     WHERE files.provider = 'google-drive' AND files.sha256 = @sha256 AND files.mime_type = @mimeType
+       AND files.access_level = @accessLevel AND files.status = 'ready' AND accounts.status = 'connected'
+       AND (@replaceId IS NULL OR files.id != @replaceId)
+     LIMIT 1`,
+    { sha256, mimeType: detectedMime, accessLevel, replaceId: replaceId ?? null },
+  );
   if (duplicate) {
     if (replaceId) {
       throw new MediaConflictError("An identical file is already in the Drive library. Select the existing file instead of replacing it.");
@@ -326,45 +331,55 @@ export async function uploadMediaFile(
   };
   let databaseCommitted = false;
   try {
-    database.transaction(() => {
+    await withTransaction(database, async (transaction) => {
       if (existing) {
-        database.prepare(`
-          UPDATE media_files SET
-            provider = 'google-drive', original_name = @original_name, object_key = @object_key,
-            thumbnail_key = @thumbnail_key, public_url = @public_url, thumbnail_url = @thumbnail_url,
-            mime_type = @mime_type, size_bytes = @size_bytes, thumbnail_size_bytes = @thumbnail_size_bytes,
-            category = @category, access_level = @access_level, download_restricted = @download_restricted,
-            title = @title, description = @description,
-            alt_text = @alt_text, caption = @caption,
-            sha256 = @sha256, image_width = @image_width, image_height = @image_height,
-            drive_account_id = @drive_account_id, drive_file_id = @drive_file_id,
-            drive_folder_id = @drive_folder_id, drive_web_view_link = @drive_web_view_link,
-            uploaded_at = @uploaded_at, status = 'ready'
-          WHERE id = @id
-        `).run(record);
-        refreshCatalogMediaReferences({ ...existing, ...record, provider: "google-drive" } as MediaFileRecord);
-        database.prepare("INSERT INTO media_file_events (file_id, action, occurred_at) VALUES (?, 'replace', ?)")
-          .run(id, uploadedAt);
+        await executeSql(
+          transaction,
+          `UPDATE media_files SET
+             provider = 'google-drive', original_name = @original_name, object_key = @object_key,
+             thumbnail_key = @thumbnail_key, public_url = @public_url, thumbnail_url = @thumbnail_url,
+             mime_type = @mime_type, size_bytes = @size_bytes, thumbnail_size_bytes = @thumbnail_size_bytes,
+             category = @category, access_level = @access_level, download_restricted = @download_restricted,
+             title = @title, description = @description,
+             alt_text = @alt_text, caption = @caption,
+             sha256 = @sha256, image_width = @image_width, image_height = @image_height,
+             drive_account_id = @drive_account_id, drive_file_id = @drive_file_id,
+             drive_folder_id = @drive_folder_id, drive_web_view_link = @drive_web_view_link,
+             uploaded_at = @uploaded_at, status = 'ready'
+           WHERE id = @id`,
+          record,
+        );
+        await refreshCatalogMediaReferences({ ...existing, ...record, provider: "google-drive" } as MediaFileRecord, transaction);
+        await executeSql(
+          transaction,
+          "INSERT INTO media_file_events (file_id, action, occurred_at) VALUES (?, 'replace', ?)",
+          [id, uploadedAt],
+        );
       } else {
-        database.prepare(`
-          INSERT INTO media_files (
-            id, provider, original_name, object_key, thumbnail_key, public_url, thumbnail_url,
-            mime_type, size_bytes, thumbnail_size_bytes, category, access_level, download_restricted,
-            title, description, alt_text, caption,
-            sha256, image_width, image_height, uploaded_by, uploaded_at, drive_account_id,
-            drive_file_id, drive_folder_id, drive_web_view_link
-          ) VALUES (
-            @id, 'google-drive', @original_name, @object_key, @thumbnail_key, @public_url, @thumbnail_url,
-            @mime_type, @size_bytes, @thumbnail_size_bytes, @category, @access_level, @download_restricted,
-            @title, @description, @alt_text, @caption,
-            @sha256, @image_width, @image_height, 'admin', @uploaded_at, @drive_account_id,
-            @drive_file_id, @drive_folder_id, @drive_web_view_link
-          )
-        `).run(record);
-        database.prepare("INSERT INTO media_file_events (file_id, action, occurred_at) VALUES (?, 'upload', ?)")
-          .run(id, uploadedAt);
+        await executeSql(
+          transaction,
+          `INSERT INTO media_files (
+             id, provider, original_name, object_key, thumbnail_key, public_url, thumbnail_url,
+             mime_type, size_bytes, thumbnail_size_bytes, category, access_level, download_restricted,
+             title, description, alt_text, caption,
+             sha256, image_width, image_height, uploaded_by, uploaded_at, drive_account_id,
+             drive_file_id, drive_folder_id, drive_web_view_link
+           ) VALUES (
+             @id, 'google-drive', @original_name, @object_key, @thumbnail_key, @public_url, @thumbnail_url,
+             @mime_type, @size_bytes, @thumbnail_size_bytes, @category, @access_level, @download_restricted,
+             @title, @description, @alt_text, @caption,
+             @sha256, @image_width, @image_height, 'admin', @uploaded_at, @drive_account_id,
+             @drive_file_id, @drive_folder_id, @drive_web_view_link
+           )`,
+          record,
+        );
+        await executeSql(
+          transaction,
+          "INSERT INTO media_file_events (file_id, action, occurred_at) VALUES (?, 'upload', ?)",
+          [id, uploadedAt],
+        );
       }
-    })();
+    });
     databaseCommitted = true;
   } catch (error) {
     await deleteUploadedPair({
@@ -391,7 +406,7 @@ export async function uploadMediaFile(
     warning = "This legacy file was replaced in Drive. Its old external-storage copy could not be removed automatically.";
   }
 
-  const saved = getMediaFile(id);
+  const saved = await getMediaFile(id);
   if (!databaseCommitted || !saved) throw new Error("The uploaded file metadata could not be read after saving.");
   return { asset: toMediaAsset(saved), reused: false, ...(warning ? { warning } : {}) };
 }
@@ -422,10 +437,13 @@ export async function ensureGoogleDrivePdfDownloadRestricted(file: MediaFileReco
   }
   if (file.download_restricted) return;
   await restrictGoogleDriveFileDownloads(file.drive_account_id, file.drive_file_id);
-  getDatabase().prepare(`
-    UPDATE media_files SET download_restricted = 1
-    WHERE id = ? AND provider = 'google-drive' AND status = 'ready'
-  `).run(file.id);
+  const database = await getDatabase();
+  await executeSql(
+    database,
+    `UPDATE media_files SET download_restricted = 1
+     WHERE id = ? AND provider = 'google-drive' AND status = 'ready'`,
+    [file.id],
+  );
 }
 
 function contentDisposition(name: string, inline: boolean) {
@@ -469,7 +487,7 @@ export async function streamGoogleDriveFile(
   const contentRange = responseHeader(object.headers, "content-range");
   if (contentLength) headers.set("Content-Length", contentLength);
   if (contentRange) headers.set("Content-Range", contentRange);
-  if (!range && !thumbnail) recordMediaEvent(file.id, "download");
+  if (!range && !thumbnail) await recordMediaEvent(file.id, "download");
   let canceled = false;
   let terminated = false;
   const stream = new ReadableStream<Uint8Array>({
