@@ -52,7 +52,7 @@ export function SiteHeader() {
           ))}
         </nav>
         <div className="nav-actions">
-          <Link className="login-button" href="/contribute">Contribute</Link>
+          <a className="login-button" href="https://buymemomo.com/jsdhami" target="_blank" rel="noopener noreferrer">Donate now</a>
           <button
             className="mobile-menu-toggle"
             type="button"
@@ -79,7 +79,7 @@ export function SiteHeader() {
                 {label}
               </Link>
             ))}
-            <Link className="mobile-menu-contribute" href="/contribute" onClick={() => setMenuOpen(false)}>Contribute</Link>
+            <a className="mobile-menu-contribute" href="https://buymemomo.com/" target="_blank" rel="noopener noreferrer" onClick={() => setMenuOpen(false)}>Donate now</a>
       </nav>
     </header>
   );
