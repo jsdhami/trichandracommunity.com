@@ -90,11 +90,10 @@ export default async function CatalogDetailPage({ params }: { params: Promise<Ro
   const metadataRows = Object.entries(entry.metadata)
     .filter(([key, value]) => key !== "pinned" && typeof value === "string" && value)
     .map(([key, value]) => [metadataLabels[key] ?? key, value as string]);
-  const related = section === "articles"
-    ? (await getCatalogPage({ section, page: 1, pageSize: 4 })).entries.filter((item) => item.slug !== entry.slug).slice(0, 3)
-    : [];
+  const related = (await getCatalogPage({ section, page: 1, pageSize: 4 })).entries
+    .filter((item) => item.slug !== entry.slug)
+    .slice(0, 3);
   const deadlineExpired = deadlineHasPassed(entry.metadata.deadline);
-  const updatedDate = Date.parse(entry.updated);
 
   return (
     <main className="page-main">
@@ -162,15 +161,38 @@ export default async function CatalogDetailPage({ params }: { params: Promise<Ro
           </section>
         )}
 
-        <div className="source-note"><strong>Before you act</strong><p>Dates, requirements, and availability can change. Please verify details with your campus or the original official source.</p></div>
-        <p className="updated-note">Updated {Number.isNaN(updatedDate) ? entry.updated.replace(/^updated\s+/i, "") : <time dateTime={entry.updated}>{new Date(updatedDate).toLocaleDateString()}</time>}</p>
-        <Link className="primary-button inline-button" href="/contribute">Suggest an update</Link>
       </article>
+
       {!!related.length && (
         <section className="container related-articles">
-          <div className="section-heading"><div><span className="eyebrow">Continue reading</span><h2>Related articles</h2></div><Link className="view-all" href="/articles">All articles →</Link></div>
+          <div className="section-heading">
+            <div>
+              <span className="eyebrow">Explore more</span>
+              <h2>Related {content.title.toLowerCase()}</h2>
+            </div>
+            <Link className="view-all" href={`/${section}`}>All {content.title.toLowerCase()} →</Link>
+          </div>
           <div className="catalog-grid">
-            {related.map((item) => <Link className="catalog-card" href={`/articles/${item.slug}`} key={item.slug}><span className="catalog-category">{item.category}</span><h3>{item.title}</h3><p>{item.summary}</p><span className="catalog-link">Read article <span>→</span></span></Link>)}
+            {related.map((item) => {
+              const imageUrl = item.featuredImage?.thumbnailUrl ?? item.featuredImage?.url;
+              return (
+                <Link className="catalog-card" href={`/${section}/${item.slug}`} key={item.slug}>
+                  {imageUrl && (
+                    <img
+                      className="catalog-card-image"
+                      src={imageUrl}
+                      alt={item.featuredImage?.alt || ""}
+                      loading="lazy"
+                      decoding="async"
+                    />
+                  )}
+                  <span className="catalog-category">{item.category}</span>
+                  <h3>{item.title}</h3>
+                  <p>{item.summary}</p>
+                  <span className="catalog-link">View details <span>→</span></span>
+                </Link>
+              );
+            })}
           </div>
         </section>
       )}
